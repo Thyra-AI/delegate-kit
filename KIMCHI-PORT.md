@@ -29,9 +29,17 @@ every ported script honours it.
   tool names as-is (no renaming); refuses to overwrite your existing custom agents unless `--force`;
   MCP detection re-scoped to `~/.config/kimchi/harness/mcp.json`.
 - `git-guard`: standalone scanner over argv words, `$(...)`, backticks, `sh -c`/`bash -c` args;
-  Claude hook payload and the PowerShell-tool mention dropped (any shell tool is scanned).
-- `check`: skipped — its self-test embeds Claude-format transcript fixtures and `~/.claude` layout
-  assertions and hard-depends on them (bench, out of scope, is its subject).
+  Claude hook payload and the PowerShell-tool mention dropped (any shell tool is scanned). The CLI
+  entry preserves word/quoting boundaries (`shlex.join` when words arrive separately) and fails open.
+  `hooks/hooks.json` no longer wires it as a Claude hook — feeding it a hook payload would deny
+  nothing; wire `dk git-guard -- '<command line>'` where your harness gates subagent shell calls.
+- `meter`: `hooks/meter.py` honours `$KIMCHI_DK_DIR` for state/events/config, so writer and
+  `dk events` agree on `state/events.jsonl`. Wiring it to subagent events is harness-side
+  (the Kimchi side has no hook system; see the Kimchi playbook addendum).
+- `check`: ported — same guardrails (determinism, starved agents, real grants, roster, director
+  model stickiness, selftests) against the new compose CLI; the Claude-only instal/hook checks
+  (`--home` installs, `dk hook` launcher, executer hook frontmatter) were dropped with the features
+  they tested.
 - `bench`: not ported — Claude transcript format adapter required.
 
 `--selftest` is implemented by `partition` (full self-test incl. worktree/join against a scratch repo), `squash` (in-memory check of the folding logic, no repo), `events` (log parsing/summarise checks) and `git-guard` (196 rule cases); `compose` has none — its splice path is covered by the functional test suite.

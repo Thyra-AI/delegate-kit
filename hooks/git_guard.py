@@ -5,8 +5,15 @@ Kimchi port of the delegate-kit git-guard, without Claude-specific hook or tool
 names (the PreToolUse payload and the dedicated PowerShell tool are gone; any shell
 tool's text is scanned the same way).
 
-    python3 git_guard.py -- <command...>    # 0 = pass-through (not blocked), 1 = blocked
-    python3 git_guard.py --selftest         # exits non-zero on any mismatch
+    python3 git_guard.py -- '<full command line>'   # preferred: the command as ONE string
+    python3 git_guard.py -- <command...>            # argv words; re-quoted per word (shlex.join)
+    python3 git_guard.py --selftest                 # exits non-zero on any mismatch
+
+Exit codes: 0 = pass-through (not blocked), 1 = blocked, 2 = bad invocation.
+The entry point preserves word/quoting boundaries: a single argument is scanned as-is,
+and several arguments are re-joined with shlex.join so that `sh -c 'git stash'` still
+arrives as three words. The entry fails open: a crash exits 0, because under the
+documented contract exit 1 means "blocked" and a crashing guard must not block commands.
 
 Scans the raw argv words for blocked git operations: stash / restore / clean / rebase /
 checkout / switch / filter-branch / filter-repo; reset --hard/--merge; commit --amend;
@@ -21,6 +28,7 @@ import binascii
 import json
 import os
 import re
+import shlex
 import sys
 
 MAX_DEPTH = 4
@@ -654,6 +662,35 @@ def _enc(script):
     return base64.b64encode(script.encode("utf-16-le")).decode("ascii")
 
 
+CLI_CASES = [
+    # (argv words, expected rc): the CLI entry must preserve word/quoting boundaries
+    (["git", "stash"], 1),
+    (["git", "status"], 0),
+    (["sh", "-c", "git stash"], 1),        # three words: -c's script is exactly one word
+    (["sh", "-c", "echo ok"], 0),
+    (["sh -c 'git push origin main'"], 1), # one string argument, scanned as-is
+    (["git log --oneline -5"], 0),
+    (["bash", "-c", "echo hi; git push"], 1),
+    (["bash", "-c", "echo git push"], 0),  # echo's arguments are prose, not commands
+    (["grep", "git push", "docs/"], 0),    # an argument that mentions git is data
+]
+
+
+def entry_command(argv):
+    """Rebuild the command line to scan from the entry point's argv.
+
+    One argument is taken as the whole command line (the documented invocation).
+    Several are re-joined with shlex.join: the invoking shell already stripped the
+    caller's quoting, and joining with plain spaces would let `sh -c 'git stash'`
+    arrive as `sh -c git stash` — a command whose -c script is the single word `git`,
+    which the scanner must not see as such. shlex.join re-quotes per word and restores
+    exactly the boundaries the caller had.
+    """
+    if len(argv) == 1:
+        return argv[0]
+    return shlex.join(argv)
+
+
 def selftest():
     bad = total = 0
 
@@ -692,6 +729,13 @@ def selftest():
         "powershell -ExecutionPolicy Bypass -File x.ps1",
     ):
         expect(check_command(cmd) is None, "expected encoded pass: %r" % (cmd[:40],))
+    for words, want_rc in CLI_CASES:
+        total += 1
+        why = check_command(entry_command(words))
+        got_rc = 1 if why else 0
+        if got_rc != want_rc:
+            bad += 1
+            print("FAIL: CLI case %r: wanted rc %d, got %d (%s)" % (words, want_rc, got_rc, why))
     print("git_guard selftest: %d cases, %d failed" % (total, bad))
     return 1 if bad else 0
 
@@ -711,9 +755,9 @@ def main():
     if argv[:1] == ["--"]:
         argv = argv[1:]
     if not argv:
-        print("usage: python3 git_guard.py -- <command...>", file=sys.stderr)
+        print("usage: python3 git_guard.py -- '<command line>'  (or argv words)", file=sys.stderr)
         return 2
-    why = check_command(" ".join(argv))
+    why = check_command(entry_command(argv))
     if why:
         print(why, file=sys.stderr)
         return 1
@@ -721,4 +765,13 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception:
+        # FAIL OPEN: exit 1 means "blocked" under this tool's contract, so a crash
+        # must not look like a deny. Print the traceback and pass the command through.
+        import traceback
+        traceback.print_exc()
+        sys.exit(0)

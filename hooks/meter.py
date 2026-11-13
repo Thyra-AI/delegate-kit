@@ -14,10 +14,11 @@ PreToolUse allowlist deny. FAIL-OPEN: any internal error exits 0 with no output.
 
 Importable: main_nudge(payload) -> str | None   (main-agent ladder; never raises).
 
-State  <config>/delegate-kit/state/<agent_id | main-<session_id>>.json  (atomic writes, pruned after 7 days)
-Events <config>/delegate-kit/state/events.jsonl  (one line per nudge / deny)
-Config <config>/delegate-kit/config.json         (defaults when missing or invalid; every flag is a kill switch)
-<config> is $CLAUDE_CONFIG_DIR or ~/.claude.
+State  <kit>/state/<agent_id | main-<session_id>>.json  (atomic writes, pruned after 7 days)
+Events <kit>/state/events.jsonl  (one line per nudge / deny)
+Config <kit>/config.json         (defaults when missing or invalid; every flag is a kill switch)
+<kit> is $KIMCHI_DK_DIR when set (the Kimchi port's base dir, default ~/.local/share/kimchi/delegate-kit
+— it is what `dk events` reads), else <config>/delegate-kit where <config> is $CLAUDE_CONFIG_DIR or ~/.claude.
 """
 import json
 import os
@@ -53,6 +54,12 @@ def config_dir():
 
 
 def kit_dir():
+    """Where state/events/config live. $KIMCHI_DK_DIR wins (the writer must agree with the
+    reader, `dk events`, which reads $KIMCHI_DK_DIR/state/events.jsonl); otherwise the
+    classic Claude location, <config>/delegate-kit."""
+    env = os.environ.get("KIMCHI_DK_DIR", "").strip()
+    if env:
+        return os.path.join(env)
     return os.path.join(config_dir(), "delegate-kit")
 
 

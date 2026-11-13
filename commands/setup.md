@@ -1,14 +1,14 @@
 ---
 name: setup
-description: Install or reconfigure the delegate-kit subagents, picking which optional integrations (Serena, graphify, or your own) they are wired for. Detects what is actually available in this environment, confirms the picks with you, then writes the composed agent definitions to ~/.claude/agents. Run this after installing the plugin, after adding or removing an MCP server, and after upgrading the plugin.
+description: Install or reconfigure the delegate-kit subagents, picking which optional integrations (Serena, graphify, or your own) they are wired for. Detects what is actually available in this environment, confirms the picks with you, then writes the composed agent definitions to your agents dir (<project>/.kimchi/agents by default in the Kimchi port). Run this after installing the plugin, after adding or removing an MCP server, and after upgrading the plugin.
 allowed-tools: Bash(python --version), Bash(python3 --version), Bash(py -3 --version), Bash(python ${CLAUDE_PLUGIN_ROOT}/bin/compose.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/bin/compose.py:*), Bash(py -3 ${CLAUDE_PLUGIN_ROOT}/bin/compose.py:*), Bash(command -v:*), Read, AskUserQuestion
 ---
 
 # delegate-kit — setup
 
 Compose the eight subagent definitions from the shipped templates plus whichever
-optional integrations this environment actually has, and install them to
-`~/.claude/agents`.
+optional integrations this environment actually has, and install them to the agents dir
+(`<project>/.kimchi/agents` in the Kimchi port; `~/.claude/agents` on the Claude Code line).
 
 **Why this exists.** Agent frontmatter is static — `tools:` is read at load time, with
 no conditionals. An agent granted a tool whose MCP server isn't installed carries dead
@@ -18,7 +18,7 @@ fixed.
 
 **The plugin deliberately ships no `agents/` directory.** If it did, its copies would
 register alongside the composed ones under the same names, and which one a caller
-spawned would be a coin flip. Composing into `~/.claude/agents` keeps exactly one
+spawned would be a coin flip. Composing into the agents dir keeps exactly one
 definition per agent.
 
 ## 1. Discover
@@ -36,12 +36,18 @@ Store stub's error, Python 2, too old) means run `python3 --version` and use tha
 prints 3.8 or newer. Below, `<py>` stands for whichever passed.
 
 ```
-<py> "${CLAUDE_PLUGIN_ROOT}/bin/compose.py" --list
+<py> "${CLAUDE_PLUGIN_ROOT}/bin/compose.py" --agents-dir <project>/.kimchi/agents --list
 ```
 
 This prints every fragment found, in both the plugin's `integrations/` and the user's
-`~/.claude/delegate-kit/integrations/` (same name = the user's wins), each with a
+`$KIMCHI_DK_DIR/integrations/` (default `~/.local/share/kimchi/delegate-kit/integrations/`;
+same name = the user's wins), each with a
 `detect_mcp` (an MCP server name), a `detect_bin` (an executable on PATH), or neither.
+In the Kimchi port, `detect_mcp` presence is read from `~/.config/kimchi/harness/mcp.json`.
+
+The `--agents-dir` tells compose where the definitions will land; without it compose needs
+to be run inside a project that already has a `.kimchi/` directory (it then uses
+`<cwd>/.kimchi/agents` on its own, and step 4 needs no flag either).
 
 If neither passes, try `py -3 --version` (same check). If none work, stop and tell the user
 delegate-kit's setup needs Python 3.8+ on PATH — don't try to compose by hand.
@@ -75,20 +81,20 @@ is a valid, working setup, just built-ins only.
 
 In the same `AskUserQuestion` call, ask a second, single-select question: **which model the
 `director` runs on** — `fable` or `opus`. Both are top-tier; which judges better shifts between
-releases, so this is the user's call. If `~/.claude/agents/.delegate-kit-stamp.json` exists, read its
+releases, so this is the user's call. If `.delegate-kit-stamp.json` exists in the agents dir, read its
 `director_model` and list that one first as the current choice; otherwise list `fable` first.
 This pin is also what director mode (`/delegate-kit:director on`) runs the whole session on.
 
 ## 4. Compose
 
 ```
-<py> "${CLAUDE_PLUGIN_ROOT}/bin/compose.py" --enable <comma,separated,names> --director-model <fable|opus>
+<py> "${CLAUDE_PLUGIN_ROOT}/bin/compose.py" --agents-dir <project>/.kimchi/agents --enable <comma,separated,names> --director-model <fable|opus>
 ```
 
 Pass `--enable ""` for none. `--director-model` is sticky: left off, the previous compose's
 choice is kept (fable on a first install). Add `--dry-run` first if the user wants to see what changes
-before it lands. Existing files in `~/.claude/agents` are backed up to
-`~/.claude/agents/.delegate-kit-backup` before being overwritten.
+before it lands. Existing files in the agents dir are backed up to its
+`.delegate-kit-backup/` before being overwritten.
 
 Composition is **declarative, not incremental**: the output is a function of the templates
 plus the enabled set, so re-running with a smaller set genuinely removes an integration —
@@ -102,10 +108,11 @@ Tell the user:
   this per file — `thinker`, `super-thinker` and `director` take none by design: the first two
   have no file access, and the director's only tool is spawning the others), and which model the
   director is pinned to;
-- that the partition tooling was installed too: `partition.py`, `bench.py` and `squash.py`, plus a
-  `dk` launcher, in `~/.claude/delegate-kit/bin/` (under `$CLAUDE_CONFIG_DIR` if that is set).
-  Compose prints the launcher path; repeat it to the user. Agents call it as
-  `sh ~/.claude/delegate-kit/bin/dk partition ...`;
+- where the partition tooling lives: the scripts stay in the kit's `bin/` (`partition.py`,
+  `squash.py`, `events.py`); agents call them as `python3 <kit>/bin/partition.py ...` or through
+  `sh .kimchi/bin/dk partition ...` when the Kimchi-side `.kimchi/bin` launcher is set up
+  (see KIMCHI-PORT.md). Compose does not install copies — the Kimchi port keeps a single
+  source of the scripts;
 - that **a new session is required** — agent definitions load at session start, so the
   current session still has the old ones;
 - **how to use the `director`** — it is not spawned like the others, it's the agent you talk to.
@@ -117,7 +124,7 @@ Tell the user:
   objective from a normal session instead, at a higher cost — mention it as the one-off path, not
   the default.) If a director ever reports it cannot spawn, raise
   `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`;
-- if any `~/.claude/agents/*.md` existed before, that the originals are in
+- if any agent files existed in the agents dir before, that the originals are in
   `.delegate-kit-backup`.
 
 Then check for the duplicate-definition trap and warn if it applies: if a **project**
@@ -156,7 +163,8 @@ Also check `.gitignore` covers `.delegate-kit/` (the run ledger). If it does not
 ## Writing a new integration
 
 To wire the agents for an MCP server that has no fragment yet, drop a file in
-`~/.claude/delegate-kit/integrations/<name>.md`:
+`$KIMCHI_DK_DIR/integrations/<name>.md` (default `~/.local/share/kimchi/delegate-kit/integrations/`;
+`~/.claude/delegate-kit/integrations/` on the Claude Code line):
 
 ```markdown
 ---
@@ -182,5 +190,5 @@ Optional per-agent override — replaces the shared prose above for this one age
 for one agent (the runner doesn't need the full symbol-navigation set the researcher does).
 A fragment with an empty `tools:` adds prose only — right for a CLI tool that runs through Bash.
 
-Fragments in `~/.claude/delegate-kit/integrations/` are never touched by a plugin update,
+Fragments in the user's integrations directory are never touched by a plugin update,
 which also makes that the place for anything you don't want in a public repo.

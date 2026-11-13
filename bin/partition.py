@@ -1217,6 +1217,37 @@ def compute_deliverables(plan):
 # ---------------------------------------------------------------- check
 
 
+def deliverable_rollup(plan, stats):
+    """Roll the after-audit up per deliverable (review unit): tagged commits, files touched
+    outside the plan, and same-layer collisions. Every stats key (a commit tag or a WU id)
+    is attributed back through its cluster; the residue nothing can be attributed to is
+    reported on its own line."""
+    tag_cluster = {}
+    for c in plan.get("clusters") or []:
+        if c.get("commit_tag"):
+            tag_cluster[c["commit_tag"].strip("[]")] = c["id"]
+        for w in c["wus"]:
+            tag_cluster[w] = c["id"]
+    lines = ["deliverables (attribution roll-up):"]
+    for i, d in enumerate(plan.get("deliverables") or []):
+        commits = unplanned = collisions = 0
+        own = set(d["clusters"])
+        for tag, st in stats.items():
+            if tag is None or tag_cluster.get(tag) not in own:
+                continue
+            commits += st.get("commits", 0)
+            unplanned += st.get("unplanned", 0)
+            collisions += st.get("collisions", 0)
+        verdict = "clean" if not (unplanned or collisions) else "%d unplanned file(s), %d collision(s)" % (
+            unplanned, collisions)
+        lines.append("  D%d %s [%s] -> %s: %d commit(s), %s" % (
+            i + 1, d["name"], ",".join(d["tags"]), d["branch"], commits, verdict))
+    loose = stats.get(None) or {}
+    if loose.get("commits"):
+        lines.append("  (unattributable: %d commit(s) with no tag, or a tag not in the plan)" % loose["commits"])
+    return "\n".join(lines)
+
+
 def normalize(plan):
     """Re-derive layer/siblings/estimates from a (possibly hand-edited) plan."""
     params = dict(DEFAULTS)
@@ -1416,7 +1447,12 @@ def additive_checker(plan):
     return fn
 
 
-def check_after(plan, base, root):
+def check_after(plan, base, root, stats=None):
+    """Audit base..HEAD commits against the plan. Returns (warnings, ncommits, ntagged).
+
+    `stats`, when passed a dict, is filled per commit tag with
+    {"commits": int, "unplanned": int(files outside every cluster)}; stats[None] collects
+    untagged commits. The caller rolls it up per deliverable (check --after does)."""
     out = []
     rc, txt = run_git(["log", "--name-only", "--format=%x1e%H%x1f%s", "%s..HEAD" % base], root)
     if rc != 0:
@@ -1434,6 +1470,13 @@ def check_after(plan, base, root):
     for c in clusters:
         planned.update(f["path"] for f in c["files"])
         planned.update(c["tests"])
+    if stats is not None:
+        stats.clear()
+        stats[None] = {"commits": 0, "unplanned": 0, "collisions": 0}
+        for tag in tag_cluster.values():
+            pass  # cluster ids, not tags; tag keys are created below
+        for tag in tag_cluster:
+            stats.setdefault(tag, {"commits": 0, "unplanned": 0, "collisions": 0})
     touched = collections.defaultdict(lambda: collections.defaultdict(list))
     untagged, unplanned = [], collections.defaultdict(set)
     ncommits = ntagged = 0
@@ -1444,6 +1487,8 @@ def check_after(plan, base, root):
         ncommits += 1
         m = re.match(r"^\[([^\]\s]+)\]", subj)
         tag = m.group(1) if m else None
+        if stats is not None:
+            stats[tag if tag in tag_cluster else None]["commits"] += 1
         if not tag:
             untagged.append("%s %s" % (sha[:7], subj[:50]))
         elif tag not in tag_cluster:
@@ -1456,6 +1501,8 @@ def check_after(plan, base, root):
                 continue
             if f not in planned:
                 unplanned[tag or "-"].add(f)
+                if stats is not None:
+                    stats[tag if tag in tag_cluster else None]["unplanned"] += 1
             if tag:
                 touched[f][tag].append(sha[:7])
     if untagged:
@@ -1479,6 +1526,10 @@ def check_after(plan, base, root):
     for (a, b), fs in sorted(pairs.items()):
         out.append({"code": "COLLISION", "cluster": tag_cluster[a], "msg": clip("[%s] and [%s] (same layer) both touched: %s%s" % (
             a, b, ", ".join(fs[:3]), " +%d" % (len(fs) - 3) if len(fs) > 3 else ""))})
+        if stats is not None:
+            for t in (a, b):
+                if t in stats:
+                    stats[t]["collisions"] += 1
     return out, ncommits, ntagged
 
 
@@ -1941,12 +1992,12 @@ def cmd_check(a):
         elif not base:
             print("after: no --base and plan has no base_sha, skipped")
         else:
-            aw, n, t = check_after(plan, base, root)
+            stats = {}
+            aw, n, t = check_after(plan, base, root, stats=stats)
             print("after: %d commit(s) since %s, %d tagged" % (n, base[:8], t))
             dels = plan.get("deliverables") or []
             if dels:
-                print("deliverables: " + ", ".join("%s(%s) -> %s" % (
-                    d["name"], ",".join(d["tags"]), d["branch"]) for d in dels))
+                print(deliverable_rollup(plan, stats))
             print(dump_warnings_only(aw) if aw else "after: no collisions, unplanned files or untagged commits")
 
 
@@ -2674,6 +2725,18 @@ def selftest():
             eq("join layer 1", (rc, git(integ, "log", "--reverse", "--format=%s", head + "..HEAD").split("\n")),
                (0, ["[W1] first", "[W2] first", "[W2] second", "[W3] c"]))
             eq("check --after for the whole run", check_after(plan, head, integ), ([], 4, 4))
+            stats = {}
+            eq("check --after with stats collection", check_after(plan, head, integ, stats=stats), ([], 4, 4))
+            eq("deliverable roll-up attributes commits per deliverable",
+               deliverable_rollup(plan, stats),
+               "deliverables (attribution roll-up):\n  D1 main [W1,W2,W3] -> dk/t/main: 4 commit(s), clean")
+            put(integ, "a.py", "loose\n", append=True)
+            commit(integ, "no tag here", "a.py")
+            stats = {}
+            aw = check_after(plan, head, integ, stats=stats)[0]
+            eq("untagged commit surfaces in the roll-up's unattributable line",
+               ([w["code"] for w in aw], "unattributable: 1 commit(s)" in deliverable_rollup(plan, stats)),
+               (["UNTAGGED"], True))
 
         with tempfile.TemporaryDirectory() as d:
             integ = os.path.join(d, "int")

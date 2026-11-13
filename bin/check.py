@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Regression checks for the composed agent definitions.
+"""Regression checks for the composed agent definitions (Kimchi port).
 
 Run after editing a template or compose.py:  python bin/check.py
 
-Two properties matter enough to guard:
+What is guarded here (the port's version of the original Claude-plugin checks):
 
 1. **Composition is deterministic.** Anthropic's prompt cache is content-keyed on
    a prefix, so a definition that differs between two composes turns a cheap cache
@@ -21,33 +21,30 @@ Two properties matter enough to guard:
    tool-less agent cannot be expressed; the harness refuses to spawn one. So an
    empty or missing grant is always a bug, never a way to say "none".
 
-4. **The partition tooling ships whole.** The roster is eight agents including a
-   `partitioner` with a real tools grant. Composing with `--home <tempdir>` (never the
-   real ~/.claude) installs byte-equal copies of bin/{partition,bench,squash,events}.py plus a
-   `dk` launcher, and that launcher runs. Each script answers `--help`.
+4. **The roster ships whole.** Eight agents from templates/agents, including a
+   `partitioner` with a real tools grant. Every script answers `--help`.
 
-5. **The executer size budget is wired.** The composed executer has `maxTurns: 150` and a one-line
-   `hooks:` mapping with PreToolUse/PostToolUse/Stop commands whose interpreter and meter.py exist.
+5. **The executer backstop is up.** The composed executer has `maxTurns: 150`.
 
-6. **The self-tests pass.** `bin/partition.py --selftest`, `bin/bench.py --selftest` and `hooks/meter.py --selftest` pass.
+6. **The self-tests pass.** `bin/partition.py --selftest`, `bin/bench.py --selftest`,
+   `bin/events.py --selftest` and `hooks/meter.py --selftest` pass.
 
-7. **The git guard is wired.** `hooks/git_guard.py --selftest` passes, and
-   `hooks/hooks.json` parses and points at a `hooks/git_guard.py` that exists.
+7. **The git guard is a working standalone scanner.** `hooks/git_guard.py --selftest`
+   passes, and the CLI entry denies blocked words passed as argv (`git stash`, a
+   `sh -c 'git push'` wrapped in words) while passing allowed ones. `hooks/hooks.json`
+   parses, and does NOT wire the guard as a Claude hook — the port is tool-agnostic
+   (see KIMCHI-PORT.md); the Claude-marketplace hook wiring lives on the Claude line.
 
-8. **The card and the main meter are wired.** `hooks/card.md` is at most 250 tokens (estimated as
-   ceil(characters / 3.5), deliberately pessimistic: English prose runs 3.5-4 characters per token and
-   there is no tokenizer in the stdlib); `hooks/hooks.json` has SessionStart (`startup|clear|compact`),
-   UserPromptSubmit and PostToolUse (`Agent|Task`) entries that run through the installed `dk hook`
-   launcher (never the slow `python3 ... || python` form); the launcher's `hook` subcommand runs the
-   card end to end from the exact hooks.json command, and is a silent no-op when setup has not run.
-   Every new hook command is fail-open: no `exec`, ends in `|| exit 0`, and exits 0 even when the
-   installed launcher is stale (a launcher that exits 2, as an older `dk` without `hook` does: a
-   UserPromptSubmit hook exiting 2 would erase the user's prompt). With CLAUDE_CONFIG_DIR unset, the
-   launcher's `hook` branch puts state next to the launcher, not under the user's home.
+8. **Events read/write locations agree.** `bin/events.py` reads
+   $KIMCHI_DK_DIR/state/events.jsonl and `hooks/meter.py` writes to the same
+   $KIMCHI_DK_DIR root when it is set.
 
-9. **The director model is the user's pick, and it sticks.** A plain compose pins the director to
-   `fable`; `--director-model opus` pins it to `opus`; a later compose into the same directory with
+9. **The director model is the user's pick, and it sticks.** A plain compose pins the
+   director to `fable`; `--director-model opus` pins it to `opus`; a later compose with
    no flag keeps `opus` (re-running setup to change integrations must not reset it).
+
+`bench` transcript summarising is unported (needs a Kimchi transcript adapter), so the
+bench checks stay aimed at the Claude-format transcripts the repo still ships.
 """
 import json
 import math
@@ -77,7 +74,10 @@ def all_integrations():
 
 
 def compose_into(outdir, enable=None):
-    cmd = [sys.executable, str(ROOT / "bin" / "compose.py"), "--out", str(outdir)]
+    """Compose with the ported CLI: --agents-dir selects the target, --integrations points
+    at the repo's fragments (compose's default is $KIMCHI_DK_DIR/integrations, user-level)."""
+    cmd = [sys.executable, str(ROOT / "bin" / "compose.py"), "--agents-dir", str(outdir),
+           "--integrations", str(ROOT / "integrations")]
     if enable:
         cmd += ["--enable", enable]
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -93,12 +93,12 @@ def director_model(outdir):
 
 
 def check_director_model():
-    compose = [sys.executable, str(ROOT / "bin" / "compose.py")]
+    compose = [sys.executable, str(ROOT / "bin" / "compose.py"), "--agents-dir"]
     with tempfile.TemporaryDirectory() as d:
         steps = [([], "fable"), (["--director-model", "opus"], "opus"), ([], "opus"),
                  (["--director-model", "fable"], "fable")]
         for extra, want in steps:
-            r = subprocess.run(compose + ["--out", d] + extra, capture_output=True, text=True)
+            r = subprocess.run(compose + [d] + extra, capture_output=True, text=True)
             if r.returncode != 0:
                 failures.append("compose.py %s exited %d: %s" % (extra, r.returncode, r.stderr.strip()))
                 return
@@ -106,9 +106,21 @@ def check_director_model():
             if got != want:
                 failures.append("compose %s pinned the director to %r, expected %r" % (extra or "(no flag)", got, want))
                 return
-        r = subprocess.run(compose + ["--out", d, "--director-model", "haiku"], capture_output=True, text=True)
+        r = subprocess.run(compose + [d, "--director-model", "haiku"], capture_output=True, text=True)
         if r.returncode == 0:
             failures.append("compose accepted --director-model haiku; only fable/opus are allowed")
+
+
+def check_executer_backstop(composed):
+    """The composed executer keeps its `maxTurns: 150` native backstop."""
+    exe = [p for p in composed if p.stem == "executer"]
+    if not exe:
+        failures.append("executer was not composed")
+        return
+    head = exe[0].read_text(encoding="utf-8").split("---", 2)
+    fm = head[1] if len(head) > 2 else ""
+    if not re.search(r"^maxTurns:\s*150\s*$", fm, re.M):
+        failures.append("composed executer lacks `maxTurns: 150`")
 
 
 def run_py(*args):
@@ -130,118 +142,6 @@ def check_roster(composed):
         failures.append("partitioner has an empty or missing tools list")
 
 
-def flow_balanced(text):
-    """True when every `[`/`{` in a one-line YAML flow value closes in order, ignoring single-quoted
-    scalars (`''` is an escaped quote) and double-quoted scalars (backslash escapes)."""
-    stack, i, n = [], 0, len(text)
-    pairs = {"]": "[", "}": "{"}
-    while i < n:
-        c = text[i]
-        if c in "'\"":
-            j = i + 1
-            while j < n:
-                if c == "\"" and text[j] == "\\":
-                    j += 2
-                    continue
-                if text[j] == c:
-                    if c == "'" and text[j + 1:j + 2] == "'":
-                        j += 2
-                        continue
-                    break
-                j += 1
-            else:
-                return False  # unterminated quote
-            i = j
-        elif c in "[{":
-            stack.append(c)
-        elif c in pairs:
-            if not stack or stack.pop() != pairs[c]:
-                return False
-        i += 1
-    return not stack
-
-
-def sh_unescape(text):
-    """Undo compose.sh_dq: a backslash before a backslash, dollar, backtick or double quote is dropped."""
-    out, k = [], 0
-    while k < len(text):
-        if text[k] == "\\" and k + 1 < len(text) and text[k + 1] in '\\$`"':
-            k += 1
-        out.append(text[k])
-        k += 1
-    return "".join(out)
-
-
-def check_executer_budget(home):
-    """The composed executer carries maxTurns 150 and the one-line size-meter hooks, and every path
-    the hook commands name exists in the throwaway home (or is the interpreter running this)."""
-    path = home / "agents" / "executer.md"
-    fm = path.read_text(encoding="utf-8").split("---", 2)[1] if path.is_file() else ""
-    if not re.search(r"^maxTurns:\s*150\s*$", fm, re.M):
-        failures.append("composed executer lacks `maxTurns: 150`")
-    lines = [ln for ln in fm.splitlines() if ln.startswith("hooks:")]
-    if len(lines) != 1:
-        failures.append("composed executer has %d one-line `hooks:` entries, expected 1" % len(lines))
-        return []
-    line = lines[0]
-    value = line[len("hooks:"):].strip()
-    if not value.startswith("{") or not value.endswith("}") or not flow_balanced(value):
-        failures.append("executer hooks line is not a balanced one-line flow mapping: %s" % line)
-    try:
-        import yaml  # optional: when PyYAML is around, require the line to really parse
-    except ImportError:
-        yaml = None
-    if yaml is not None:
-        try:
-            doc = yaml.safe_load(value)
-            if not (isinstance(doc, dict) and {"PreToolUse", "PostToolUse", "Stop"} <= set(doc)):
-                failures.append("executer hooks line parsed but lacks PreToolUse/PostToolUse/Stop: %s" % line)
-        except yaml.YAMLError as exc:
-            failures.append("executer hooks line is not valid YAML: %s" % exc)
-    if "${" in line:
-        failures.append("executer hooks line contains `${`: %s" % line)
-    for event in ("PreToolUse", "PostToolUse", "Stop"):
-        if event + ": [" not in line:
-            failures.append("executer hooks line lacks %s" % event)
-    for flag in ("--gate", "--cleanup"):
-        if line.count(flag) != 1:
-            failures.append("executer hooks line should carry %s exactly once" % flag)
-    cmds = [c.replace("''", "'") for c in re.findall(r"command: '((?:[^']|'')*)'", line)]
-    if len(cmds) != 3:
-        failures.append("executer hooks line has %d commands, expected 3" % len(cmds))
-    meter = (home / "delegate-kit" / "bin" / "meter.py").as_posix()
-    for cmd in cmds:
-        m = re.match(r'"((?:[^"\\]|\\.)+)" -S "((?:[^"\\]|\\.)+)" --role executer', cmd)
-        if not m:
-            failures.append("executer hook command is not `\"<python>\" -S \"<meter>\" --role executer`: %s" % cmd)
-            continue
-        py, mp = sh_unescape(m.group(1)), sh_unescape(m.group(2))
-        if not Path(py).is_file():
-            failures.append("executer hook interpreter does not exist: %s" % py)
-        if mp != meter or not Path(mp).is_file():
-            failures.append("executer hook meter path is wrong or missing: %s (want %s)" % (mp, meter))
-        if not cmd.rstrip().endswith("|| exit 0") or re.search(r"\bexec\b", cmd):
-            failures.append("executer hook command is not fail-open (no `exec`, must end in `|| exit 0`): %s" % cmd)
-    return cmds
-
-
-def check_executer_fail_open(cmds, sh):
-    """Run every rendered executer hook command with the meter script gone, and with the interpreter
-    gone: each must exit 0 (exit 2 would block every PreToolUse call / keep a Stop agent running)."""
-    with tempfile.TemporaryDirectory() as empty:
-        gone = (Path(empty) / "missing" / "meter.py").as_posix()
-        for cmd in cmds:
-            m = re.match(r'"((?:[^"\\]|\\.)+)" -S "((?:[^"\\]|\\.)+)"', cmd)
-            if not m:
-                continue  # already reported
-            for what, broken in (("meter.py", cmd.replace(m.group(2), gone, 1)),
-                                 ("interpreter", cmd.replace(m.group(1), gone + ".exe", 1))):
-                r = subprocess.run([sh, "-c", broken], input="{}", capture_output=True, text=True)
-                if r.returncode != 0:
-                    failures.append("executer hook with missing %s must exit 0 (rc %d): %s"
-                                    % (what, r.returncode, broken[-60:]))
-
-
 CARD_MAX_TOKENS = 250
 CHARS_PER_TOKEN = 3.5
 
@@ -250,17 +150,9 @@ def card_tokens(text):
     return math.ceil(len(text) / CHARS_PER_TOKEN)
 
 
-def hook_commands(event):
-    """-> [(matcher or None, command)] for one event of hooks/hooks.json ([] if absent or unparsable)."""
-    try:
-        doc = json.loads((ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))
-        return [(e.get("matcher"), h.get("command", "")) for e in doc["hooks"].get(event, [])
-                for h in e.get("hooks", [])]
-    except (OSError, ValueError, AttributeError, KeyError):
-        return []
-
-
-def check_card_and_main_hooks():
+def check_card():
+    """The card stays within its 250-token budget (estimated as ceil(chars / 3.5),
+    deliberately pessimistic: English prose runs 3.5-4 characters per token)."""
     card = ROOT / "hooks" / "card.md"
     if not card.is_file():
         failures.append("hooks/card.md is missing")
@@ -268,150 +160,6 @@ def check_card_and_main_hooks():
         n = card_tokens(card.read_text(encoding="utf-8").strip())
         if n > CARD_MAX_TOKENS:
             failures.append("hooks/card.md is ~%d tokens (ceil(chars/%s)), limit %d" % (n, CHARS_PER_TOKEN, CARD_MAX_TOKENS))
-    for ev, want_matcher, needle in (
-        ("SessionStart", "startup|clear|compact", "hook card"),
-        ("UserPromptSubmit", None, "hook meter --role main"),
-        ("PostToolUse", "Agent|Task", "hook meter --role main"),
-    ):
-        got = hook_commands(ev)
-        if len(got) != 1:
-            failures.append("hooks.json %s has %d entries, expected 1" % (ev, len(got)))
-            continue
-        matcher, cmd = got[0]
-        if matcher != want_matcher:
-            failures.append("hooks.json %s matcher is %r, expected %r" % (ev, matcher, want_matcher))
-        if needle not in cmd or "delegate-kit/bin/dk" not in cmd:
-            failures.append("hooks.json %s should run `dk %s`: %s" % (ev, needle, cmd))
-        if "python" in cmd:
-            failures.append("hooks.json %s must route through the dk launcher, not python directly: %s" % (ev, cmd))
-        if "${" in cmd:
-            failures.append("hooks.json %s command contains `${`: %s" % (ev, cmd))
-        if re.search(r"\bexec\b", cmd) or not cmd.rstrip().endswith("|| exit 0"):
-            failures.append("hooks.json %s command is not fail-open (no `exec`, must end in `|| exit 0`): %s" % (ev, cmd))
-    pre = hook_commands("PreToolUse")
-    if [m for m, _ in pre] != ["Bash|PowerShell"] or "hooks/git_guard.py" not in pre[0][1]:
-        failures.append("hooks.json PreToolUse should be exactly the Bash|PowerShell git_guard entry")
-    elif not pre[0][1].rstrip().endswith("|| exit 0"):
-        failures.append("hooks.json git_guard command is not fail-open (must end in `|| exit 0`): %s" % pre[0][1])
-
-
-def check_hook_launcher(home, dk):
-    """Run the exact hooks.json commands against the throwaway home (and against an empty one)."""
-    sh = shutil.which("sh")
-    if not sh:
-        return  # check_install already recorded the skip
-    cmds = {ev: hook_commands(ev) for ev in ("SessionStart", "UserPromptSubmit", "PostToolUse")}
-    if not all(cmds.values()):
-        return  # already reported
-    card_cmd, meter_cmd = cmds["SessionStart"][0][1], cmds["UserPromptSubmit"][0][1]
-    payload = json.dumps({"hook_event_name": "SessionStart", "source": "startup", "session_id": "chk"})
-    env = dict(os.environ, CLAUDE_CONFIG_DIR=str(home))
-
-    def run(cmd, env, stdin):
-        return subprocess.run([sh, "-c", cmd], input=stdin, capture_output=True, text=True, env=env)
-
-    r = run(card_cmd, env, payload)
-    try:
-        ctx = json.loads(r.stdout)["hookSpecificOutput"]
-        ok = ctx["hookEventName"] == "SessionStart" and ctx["additionalContext"] == (ROOT / "hooks" / "card.md").read_text(encoding="utf-8").strip()
-    except (ValueError, KeyError, TypeError):
-        ok = False
-    if r.returncode != 0 or not ok:
-        failures.append("hooks.json SessionStart command did not emit the card (rc %d): %s" % (r.returncode, (r.stdout + r.stderr).strip()[:300]))
-    r = run(meter_cmd, env, json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "chk"}))
-    if r.returncode != 0 or r.stdout.strip():
-        failures.append("hooks.json UserPromptSubmit command should be a silent no-op without a transcript (rc %d): %s"
-                        % (r.returncode, (r.stdout + r.stderr).strip()[:300]))
-    with tempfile.TemporaryDirectory() as stale:  # a stale launcher (older dk, no `hook`) exits 2: still exit 0
-        fake = Path(stale) / "delegate-kit" / "bin" / "dk"
-        fake.parent.mkdir(parents=True)
-        fake.write_text("#!/bin/sh\necho dk: unknown command hook >&2\nexit 2\n", encoding="utf-8", newline="\n")
-        for ev, entries in cmds.items():
-            r = run(entries[0][1], dict(os.environ, CLAUDE_CONFIG_DIR=stale), payload)
-            if r.returncode != 0 or r.stdout:
-                failures.append("hooks.json %s command must exit 0 with a stale launcher that exits 2 (rc %d): %s"
-                                % (ev, r.returncode, (r.stdout + r.stderr).strip()[:300]))
-    with tempfile.TemporaryDirectory() as bare:  # CLAUDE_CONFIG_DIR unset: state lands next to the launcher
-        shutil.copytree(home / "delegate-kit", Path(bare) / "delegate-kit")
-        (Path(bare) / "delegate-kit" / "config.json").unlink(missing_ok=True)  # defaults: the main meter is on
-        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
-        env.update(HOME=bare + "-home", USERPROFILE=bare + "-home")
-        compact = json.dumps({"hook_event_name": "SessionStart", "source": "compact", "session_id": "d2chk"})
-        r = subprocess.run([sh, (Path(bare) / "delegate-kit" / "bin" / "dk").as_posix(), "hook", "meter", "--role", "main"],
-                           input=compact, capture_output=True, text=True, env=env)
-        if r.returncode != 0 or not (Path(bare) / "delegate-kit" / "state" / "main-d2chk.json").is_file():
-            failures.append("dk hook with CLAUDE_CONFIG_DIR unset should keep state beside the launcher (rc %d): %s"
-                            % (r.returncode, (r.stdout + r.stderr).strip()[:300]))
-        for junk in ("bogus", "card"):  # unknown hook name / hook script crash path: still exit 0
-            r = subprocess.run([sh, (Path(bare) / "delegate-kit" / "bin" / "dk").as_posix(), "hook", junk],
-                               input="not json", capture_output=True, text=True, env=env)
-            if r.returncode != 0:
-                failures.append("dk hook %s must exit 0 (rc %d)" % (junk, r.returncode))
-    with tempfile.TemporaryDirectory() as empty:  # setup never ran: fail-open, no output, exit 0
-        for cmd in (card_cmd, meter_cmd):
-            r = run(cmd, dict(os.environ, CLAUDE_CONFIG_DIR=empty), payload)
-            if r.returncode != 0 or r.stdout or r.stderr:
-                failures.append("hook command is not a silent no-op before setup (rc %d): %s"
-                                % (r.returncode, (r.stdout + r.stderr).strip()[:300]))
-
-
-def check_install():
-    """Compose into a throwaway --home and exercise what lands there."""
-    with tempfile.TemporaryDirectory() as home:
-        r = run_py(ROOT / "bin" / "compose.py", "--home", home, "--enable", "")
-        if r.returncode != 0:
-            failures.append("compose.py --home exited %d:\n%s" % (r.returncode, r.stderr.strip()))
-            return
-        dest = Path(home) / "delegate-kit" / "bin"
-        for name in SCRIPTS:
-            src, got = ROOT / "bin" / (name + ".py"), dest / (name + ".py")
-            if not got.is_file():
-                failures.append("compose did not install %s" % got.name)
-            elif got.read_bytes() != src.read_bytes():
-                failures.append("installed %s differs from bin/%s" % (got.name, src.name))
-        meter_src, meter_got = ROOT / "hooks" / "meter.py", dest / "meter.py"
-        if not meter_got.is_file():
-            failures.append("compose did not install meter.py")
-        elif meter_got.read_bytes() != meter_src.read_bytes():
-            failures.append("installed meter.py differs from hooks/meter.py")
-        if (dest / "meter_selftest.py").exists():
-            failures.append("compose installed meter_selftest.py (dev/CI only; runtime gets meter.py alone)")
-        exec_cmds = check_executer_budget(Path(home))
-        for name in ("card.py", "card.md"):
-            src, got = ROOT / "hooks" / name, dest / name
-            if not got.is_file():
-                failures.append("compose did not install %s" % name)
-            elif got.read_bytes() != src.read_bytes():
-                failures.append("installed %s differs from hooks/%s" % (name, name))
-        cfg = Path(home) / "delegate-kit" / "config.json"
-        try:
-            defaults = json.loads(cfg.read_text(encoding="utf-8"))
-            if not (defaults.get("card", {}).get("enabled") is True
-                    and defaults["meter"]["main"]["delegate_at"] == 200000
-                    and defaults["meter"]["executer"]["stop_tokens"] == 150000):
-                failures.append("compose wrote config.json with unexpected defaults")
-        except (OSError, ValueError, KeyError) as exc:
-            failures.append("compose did not write a valid config.json: %s" % exc)
-        else:
-            cfg.write_text('{"meter": {"main": {"enabled": false}}}', encoding="utf-8")
-            r = run_py(ROOT / "bin" / "compose.py", "--home", home, "--enable", "")
-            if r.returncode != 0 or cfg.read_text(encoding="utf-8") != '{"meter": {"main": {"enabled": false}}}':
-                failures.append("compose overwrote an existing config.json")
-        dk = dest / "dk"
-        if not dk.is_file():
-            failures.append("compose did not write the dk launcher")
-            return
-        sh = shutil.which("sh")
-        if not sh:
-            skipped.append("`sh` not on PATH: the dk launcher, hook launcher and executer fail-open run checks did not run")
-            return
-        check_executer_fail_open(exec_cmds, sh)
-        r = subprocess.run([sh, dk.as_posix(), "partition", "--help"],
-                           capture_output=True, text=True)
-        if r.returncode != 0:
-            failures.append("`sh dk partition --help` exited %d:\n%s"
-                            % (r.returncode, (r.stderr or r.stdout).strip()))
-        check_hook_launcher(Path(home), dk)
 
 
 def check_scripts_and_guard():
@@ -458,8 +206,18 @@ def check_scripts_and_guard():
     except (OSError, ValueError) as exc:
         failures.append("hooks/hooks.json does not parse: %s" % exc)
         return
-    if "hooks/git_guard.py" not in text:
-        failures.append("hooks/hooks.json does not reference hooks/git_guard.py")
+    if "hooks/git_guard.py" in text:
+        failures.append("hooks/hooks.json still wires git_guard.py as a Claude hook, but the ported "
+                        "guard is a standalone argv scanner: fed a Claude hook payload it exits 2 and "
+                        "denies nothing. Wire it via `dk git-guard -- '<command>'` instead.")
+    # CLI entry: blocked commands as argv words (quoting boundaries preserved), allowed ones pass.
+    for words, want in ((["git", "stash"], 1), (["sh", "-c", "git push"], 1),
+                        (["sh", "-c", "echo hi; git push"], 1), (["git status"], 0),
+                        (["grep", "git push", "docs/"], 0)):
+        r = subprocess.run([sys.executable, str(guard), "--"] + words, capture_output=True, text=True)
+        if (r.returncode == 1) != (want == 1):
+            failures.append("git_guard CLI %r: rc %d, expected %d (%s%s)"
+                            % (words, r.returncode, want, r.stdout.strip(), r.stderr.strip()))
 
 
 def check_bench_summary():
@@ -587,7 +345,10 @@ def check_serena_fragment():
 
 
 def check_events():
-    """`dk events` summarises a synthetic events.jsonl, directly and through the installed launcher."""
+    """`events.py` summarises a synthetic events.jsonl, and its default location agrees
+    with the writer: with $KIMCHI_DK_DIR set, events.py reads <kit>/state/events.jsonl and
+    hooks/meter.py resolves <kit>/state under the same root."""
+    import importlib.util
     rows = [{"ts": "2026-10-01T10:00:00Z", "role": "main", "level": "delegate", "context": 210000, "calls": 3},
             {"ts": "2026-10-02T10:00:00Z", "role": "executer", "level": "L1", "context": 1, "calls": 40},
             {"ts": "2026-10-02T11:00:00Z", "role": "executer", "level": "L2", "context": 2, "calls": 60}]
@@ -603,20 +364,21 @@ def check_events():
                 or out.get("by_day", {}).get("2026-10-02") != 2 or out.get("skipped") != 1):
             failures.append("%s summarised the synthetic log wrongly: %s" % (label, r.stdout.strip()[:300]))
 
+    events_py = ROOT / "bin" / "events.py"
     with tempfile.TemporaryDirectory() as d:
         log = Path(d) / "events.jsonl"
         log.write_text("\n".join(json.dumps(x) for x in rows) + "\ngarbage\n", encoding="utf-8")
-        verify(run_py(ROOT / "bin" / "events.py", "--file", log, "--json", "--last", "2"), "events.py --json")
-        r = run_py(ROOT / "bin" / "events.py", "--file", log, "--json", "--since", "2026-10-02")
+        verify(run_py(events_py, "--file", log, "--json", "--last", "2"), "events.py --json")
+        r = run_py(events_py, "--file", log, "--json", "--since", "2026-10-02")
         try:
             since_total = json.loads(r.stdout).get("total")
         except ValueError:
             since_total = None
         if r.returncode != 0 or since_total != 2:
             failures.append("events.py --since did not filter by day: %s" % (r.stdout + r.stderr).strip()[:300])
-        if run_py(ROOT / "bin" / "events.py", "--since", "yesterday").returncode != 2:
+        if run_py(events_py, "--since", "yesterday").returncode != 2:
             failures.append("events.py accepted a malformed --since")
-        r = run_py(ROOT / "bin" / "events.py", "--file", log, "--json", "--since", "2026-10-2")
+        r = run_py(events_py, "--file", log, "--json", "--since", "2026-10-2")
         try:
             unpadded = (json.loads(r.stdout).get("total"), json.loads(r.stdout).get("since"))
         except ValueError:
@@ -624,39 +386,36 @@ def check_events():
         if r.returncode != 0 or unpadded != (2, "2026-10-02"):
             failures.append("events.py --since 2026-10-2 was not normalised/compared as a date: %s"
                             % (r.stdout + r.stderr).strip()[:300])
-        r = run_py(ROOT / "bin" / "events.py", "--file", d)
+        r = run_py(events_py, "--file", d)
         if r.returncode == 0 or "cannot read" not in r.stderr:
             failures.append("events.py reported a directory --file as a clean read (rc %d): %s"
                             % (r.returncode, (r.stdout + r.stderr).strip()[:200]))
-        with tempfile.TemporaryDirectory() as cfg:
-            state = Path(cfg) / "delegate-kit" / "state"
-            state.mkdir(parents=True)
+        with tempfile.TemporaryDirectory() as kit:
+            state = Path(kit) / "state"
+            state.mkdir()
             (state / "events.jsonl").write_text(log.read_text(encoding="utf-8"), encoding="utf-8")
-            env = dict(os.environ, CLAUDE_CONFIG_DIR=cfg)
-            r = subprocess.run([sys.executable, str(ROOT / "bin" / "events.py"), "--json"],
+            env = dict(os.environ, KIMCHI_DK_DIR=kit)
+            r = subprocess.run([sys.executable, str(events_py), "--json"],
                                capture_output=True, text=True, env=env)
             try:
-                from_cfg = json.loads(r.stdout).get("total")
+                from_kit = json.loads(r.stdout).get("total")
             except ValueError:
-                from_cfg = None
-            if r.returncode != 0 or from_cfg != 3:
-                failures.append("events.py run from the repo bin/ ignored $CLAUDE_CONFIG_DIR/delegate-kit: %s"
+                from_kit = None
+            if r.returncode != 0 or from_kit != 3:
+                failures.append("events.py ignored $KIMCHI_DK_DIR/state: %s"
                                 % (r.stdout + r.stderr).strip()[:300])
-        if run_py(ROOT / "bin" / "events.py", "--selftest").returncode != 0:
+            spec = importlib.util.spec_from_file_location("dk_meter", ROOT / "hooks" / "meter.py")
+            meter = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(meter)
+            os.environ["KIMCHI_DK_DIR"] = kit
+            try:
+                got = (meter.kit_dir(), meter.state_dir())
+            finally:
+                os.environ.pop("KIMCHI_DK_DIR", None)
+            if got != (kit, os.path.join(kit, "state")):
+                failures.append("meter.py does not honour $KIMCHI_DK_DIR: kit_dir()/state_dir()=%r" % (got,))
+        if run_py(events_py, "--selftest").returncode != 0:
             failures.append("events.py --selftest failed")
-        sh = shutil.which("sh")
-        if not sh:
-            return  # already recorded as skipped by check_install
-        with tempfile.TemporaryDirectory() as home:
-            if run_py(ROOT / "bin" / "compose.py", "--home", home, "--enable", "").returncode != 0:
-                return  # compose failure is reported by check_install
-            state = Path(home) / "delegate-kit" / "state"
-            state.mkdir(parents=True, exist_ok=True)
-            (state / "events.jsonl").write_text(log.read_text(encoding="utf-8"), encoding="utf-8")
-            dk = Path(home) / "delegate-kit" / "bin" / "dk"
-            r = subprocess.run([sh, dk.as_posix(), "events", "--json", "--last", "2"],
-                               capture_output=True, text=True)
-            verify(r, "`sh dk events --json`")
 
 
 def main():
@@ -676,6 +435,7 @@ def main():
                     )
 
         check_roster(first)
+        check_executer_backstop(first)
 
         for path in first:
             head = path.read_text(encoding="utf-8").split("---", 2)
@@ -722,10 +482,9 @@ def main():
 
     check_serena_fragment()
     check_director_model()
-    check_install()
     check_scripts_and_guard()
     check_bench_summary()
-    check_card_and_main_hooks()
+    check_card()
     check_events()
 
     if failures:
@@ -737,11 +496,12 @@ def main():
         for note in skipped:
             print("SKIPPED: " + note)
         if "--allow-skip" not in sys.argv[1:]:
-            print("FAIL: %d check(s) could not run; install `sh` (Git Bash) or pass --allow-skip" % len(skipped))
+            print("FAIL: %d check(s) could not run; pass --allow-skip" % len(skipped))
             return 1
         print("WARNING: passing with skipped checks (--allow-skip); this is NOT a full pass")
-    print("ok: composition is deterministic; every agent has a real tools: grant; "
-          "partition tooling installs and runs; git guard wired; card and main-meter hooks wired; director model selectable and sticky")
+    print("ok: composition is deterministic; every agent has a real tools: grant; the roster ships; "
+          "the executer backstop is up; the git guard scans argv with quoting intact; events/meter "
+          "locations agree; the director model is selectable and sticky")
     return 0
 
 

@@ -358,7 +358,10 @@ def main() -> int:
         return 2
     agents_dir = args.agents_dir or agents_dir
     user_integrations = dk / "integrations"
-    integration_dirs = list(args.integrations) if args.integrations is not None else [user_integrations]
+    # Later directories win, so a user fragment overrides a shipped one by name
+    # (the original --list merged the plugin's integrations/ with the user's the same way).
+    integration_dirs = (list(args.integrations) if args.integrations is not None
+                        else [here / "integrations", user_integrations])
     templates_dir = args.templates
     if templates_dir is None:
         local = here / "templates" / "agents"

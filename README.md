@@ -321,7 +321,7 @@ One executer was handed a whole "Stage 2": build a wrapper, migrate every provid
 
 The fix is to scope and size the work at planning time. The sizing target is **about 100k tokens of peak context per agent, roughly 30 tool calls**; it is an input to the plan. The executer also has a runtime budget as a backstop (below), so a plan that was cut too big ends in a clean handback rather than a 340k-token run.
 
-**Executer size budget.** The composed `executer` carries a frontmatter hook (rendered by `compose.py` with absolute paths to `~/.claude/delegate-kit/bin/meter.py`) that meters its own context and fires only for its own tool calls:
+**Executer size budget.** The size-meter hook (`hooks/meter.py`) meters the executer's context and fires for its tool calls. On the Claude Code line it is wired into the composed executer's frontmatter; on this Kimchi port the harness wires the meter (the composed executer keeps its `maxTurns: 150` backstop — `bin/check.py` asserts it), and `meter.py` honours `$KIMCHI_DK_DIR` for its state, so writer and `dk events` read the same log:
 
 | Level | Trigger | What happens |
 |---|---|---|
@@ -330,7 +330,7 @@ The fix is to scope and size the work at planning time. The sizing target is **a
 | L3 | 150k context | context-growing tools are denied ("Size budget reached"); only edits to files it already touched and single `git status`, `git diff --stat|--name-only|--name-status` (optionally `--cached`), `git log -1` (or `-n` up to 5), `git add <explicit file paths>`, `git commit -m` commands remain (no `&&`, `cd`, heredoc, `$()`, `-a`, globs, directories) |
 | backstop | `maxTurns: 150` | native stop; the parent gets no report, so read `git log` |
 
-A `SIZE-HANDBACK` report (done / remaining with `path:line` anchors / commits / unverified) tells the orchestrator to spawn a **fresh** executer with the remaining list under the same `[Wn]` tag, never to resume the old one. Thresholds and the kill switch live in `~/.claude/delegate-kit/config.json`, written once by `/delegate-kit:setup` and never overwritten: `meter.executer.{enabled, commit_every_calls, wrapup_calls, wrapup_tokens, stop_tokens}` (defaults 40, 60, 120000, 150000). Set `"meter": {"executer": {"enabled": false}}` to turn the nudges and the L3 gate off; `maxTurns` stays.
+A `SIZE-HANDBACK` report (done / remaining with `path:line` anchors / commits / unverified) tells the orchestrator to spawn a **fresh** executer with the remaining list under the same `[Wn]` tag, never to resume the old one. Thresholds and the kill switch live in the kit's `config.json` (`$KIMCHI_DK_DIR/config.json`, default `~/.local/share/kimchi/delegate-kit/config.json`; under `$CLAUDE_CONFIG_DIR/delegate-kit/` on the Claude Code line): `meter.executer.{enabled, commit_every_calls, wrapup_calls, wrapup_tokens, stop_tokens}` (defaults 40, 60, 120000, 150000). Set `"meter": {"executer": {"enabled": false}}` to turn the nudges and the L3 gate off; `maxTurns` stays.
 
 **The procedure, in brief** (the `/subagents` skill has the full version, and the director follows it too):
 
@@ -352,10 +352,10 @@ A `SIZE-HANDBACK` report (done / remaining with `path:line` anchors / commits / 
 | `dk partition show <Cn>` | One cluster, compact: primary files, hit lines, the scoped test command, its siblings. This is what goes in a brief. |
 | `dk partition check --after` | Audits the commits after the run against the plan: `COLLISION`, `UNPLANNED` and `UNTAGGED` work. |
 | `dk bench` | Reads your Claude Code transcripts (a subagent `.jsonl`, a session, or a session id) and reports, per agent, requests, tool calls, peak context, cumulative input and cost. `--json` for machine output, `--price MODEL=IN,OUT,CW,CR` to override the rates. With `--plan schedule.json` it prints estimated vs actual per piece, matching agents to pieces by the `[Wn]` tag in their description. |
-| `dk partition calibrate --bench <bench.json> --plan <schedule.json>` | Refits the estimate constants from real runs (`bench.json` is `dk bench <session> --json`) and writes them to `~/.claude/delegate-kit/calibration.json`, which `plan` loads automatically. Worth running after every partitioned run. |
+| `dk partition calibrate --bench <bench.json> --plan <schedule.json>` | Refits the estimate constants from real runs (`bench.json` is `dk bench <session> --json`) and writes them to `$KIMCHI_DK_DIR/calibration.json` (default `~/.local/share/kimchi/delegate-kit/calibration.json`), which `plan` loads automatically. Worth running after every partitioned run. |
 | `dk squash` | Folds the run's commits into one per tag. See below. |
 
-**`dk events`.** Summarises the context meter's event log: totals, then counts by role, level and UTC day, and the last N events. `dk events [--since YYYY-MM-DD] [--last N] [--json] [--file PATH]`. Without `--file` it reads the log in the kit directory the script is installed in, else `$CLAUDE_CONFIG_DIR/delegate-kit`, else `~/.claude/delegate-kit`. An unpadded `--since` (`2026-7-3`) is accepted and normalised; an unreadable log (or a directory) exits 1 with `dk events: cannot read ...`.
+**`dk events`.** Summarises the context meter's event log: totals, then counts by role, level and UTC day, and the last N events. `dk events [--since YYYY-MM-DD] [--last N] [--json] [--file PATH]`. Without `--file` it reads `$KIMCHI_DK_DIR/state/events.jsonl` (default `~/.local/share/kimchi/delegate-kit/state/events.jsonl`) — the same root `hooks/meter.py` writes to when `$KIMCHI_DK_DIR` is set. An unpadded `--since` (`2026-7-3`) is accepted and normalised; an unreadable log (or a directory) exits 1 with `dk events: cannot read ...`. A missing log is not an error: it prints zero events.
 
 **`dk bench --summary`.** Aggregates a whole period instead of one session: `dk bench --summary --since YYYY-MM-DD [--project SLUG] [--json]` scans `<CLAUDE_CONFIG_DIR or ~/.claude>/projects` (or one project's folder) and prints a row per agent type (runs, requests, tool calls, peak context p50/p90, output, cost), then main, workers and TOTAL, plus how many forked transcript copies it removed so they are not double-counted. `--since` is a UTC date applied per response and tool call, and is required; combining `--summary` with a PATH or `--plan` is an error.
 
@@ -374,14 +374,20 @@ History stays linear, so `check --after` and `squash` work as before. Leave READ
 
 **Tag-and-squash commits.** Each agent commits its own work with the tag of its piece: `git add <explicit paths>`, then `git commit -m "[W3] what changed"`. One commit or many is fine, because the tag is what groups them. When the run is over, `dk squash` folds every tag into a single commit, starting from `base_sha`. It refuses on a dirty tree, never touches anything already pushed, and on a conflict it aborts and leaves history exactly as it was. The result is one commit per piece of work, with no coordination between parallel agents.
 
-**The git guard.** The plugin ships a `PreToolUse` hook (`hooks/git_guard.py`) that denies destructive git commands run through a subagent's `Bash` or `PowerShell` tool:
+**The git guard.** `hooks/git_guard.py` is a standalone, tool-agnostic argv scanner that denies destructive git commands in a subagent's shell commands. It takes the command as one string (or re-quoted argv words) and exits 1 on deny, 0 on pass, 2 on a bad invocation:
+
+```
+python3 hooks/git_guard.py -- '<command line>'     # or: sh .kimchi/bin/dk git-guard -- '<command line>'
+```
+
+Feed every shell command through it before a subagent's call runs (the orchestrating session does this, or a harness deny-list extension such as review-gate's); on the Claude Code line the same rules were wired as a `PreToolUse` hook. Denied:
 
 - `stash`, `restore`, `clean`, `rebase`, `filter-branch`, `filter-repo`, `checkout` and `switch`,
 - `reset --hard` or `--merge`, `commit --amend`, `branch -D`,
 - `add -A`, `add .` and the other add-everything forms,
 - every `git push`, plain or forced, however it is chained or wrapped. Pushes run in the main session: a subagent commits its work and reports `ready to push: <branch> @ <sha>`.
 
-`git add <paths>`, `commit`, `log`, `diff`, `status` and `show` pass. When you push from your own session, run it as a background Bash call (`run_in_background: true`), because a pre-push review such as review-gate's can exceed the 10-minute foreground limit; the agent tells you it is running, does not poll, and reports the review verdict when the completion notification arrives. `checkout` and `switch` are blocked outright, since `checkout <file>` and `checkout <branch>` can't be told apart and either one disturbs a tree other agents are working in. The hook covers **subagents only**: your own session is untouched. It is a guardrail against habitual commands, not a sandbox. It unquotes words the way bash does (`git \push`, `git $'push'` are caught) and scans `$(...)`, backticks and the script argument of `sh -c`/`bash -c`/`eval`/`powershell -Command`, but a quoted argument such as `grep "git push" docs/` is data and passes. Known gaps: the body of a heredoc is never scanned (so `bash <<EOF ... git push ... EOF` gets through), nor are script files run by path (`powershell -File x.ps1`, `bash x.sh`), and it doesn't catch aliases, scripts that call git, or `python -c "import subprocess..."`. It fails open, so a bug in the hook never blocks your agents.
+`git add <paths>`, `commit`, `log`, `diff`, `status` and `show` pass. When you push from your own session, run it as a background Bash call (`run_in_background: true`), because a pre-push review such as review-gate's can exceed the 10-minute foreground limit; the agent tells you it is running, does not poll, and reports the review verdict when the completion notification arrives. `checkout` and `switch` are blocked outright, since `checkout <file>` and `checkout <branch>` can't be told apart and either one disturbs a tree other agents are working in. It covers **subagents only** — whatever wires it (orchestrator or harness gate) scans subagent shell calls, not your own session's. It is a guardrail against habitual commands, not a sandbox. It unquotes words the way bash does (`git \push`, `git $'push'` are caught) and scans `$(...)`, backticks and the script argument of `sh -c`/`bash -c`/`eval`/`powershell -Command`, but a quoted argument such as `grep "git push" docs/` is data and passes. Known gaps: the body of a heredoc is never scanned (so `bash <<EOF ... git push ... EOF` gets through), nor are script files run by path (`powershell -File x.ps1`, `bash x.sh`), and it doesn't catch aliases, scripts that call git, or `python -c "import subprocess..."`. Its entry point fails open (a crash exits 0, never the deny code), so a bug in the guard never blocks your agents.
 
 ## Integrations — the agents are wired for what you actually have
 
@@ -489,9 +495,10 @@ than silently dropping your whole grant.
 
 Nothing here is hidden. This is everything delegate-kit executes or writes on your machine.
 
-**A `PreToolUse` hook (`hooks/git_guard.py`).** It runs before every `Bash` and `PowerShell` tool call, and its
-git guard acts only when the call comes from a **subagent** — your own session's commands are never
-blocked or altered (the context meter below can add a note to your session's calls, never a decision). If the hook script or its interpreters are missing it passes through (`|| exit 0`) rather than blocking your tools. It
+**A standalone git guard (`hooks/git_guard.py`).** It scans the shell commands your subagents are about
+to run and denies the destructive git forms — wire it wherever your harness gates subagent shell calls
+(`python3 hooks/git_guard.py -- '<command line>'`: exit 1 denies, 0 passes; the Claude Code line wires
+the same script as a `PreToolUse` hook). Its deny list:
 denies destructive git: `stash`, `restore`, `clean`, `rebase`, `checkout`, `switch`,
 `filter-branch`/`filter-repo`, `reset --hard`/`--merge`, `commit --amend`, forced branch delete or
 move, `add -A`/`-u`/`.` (explicit paths only), and every push (pushes run in the main session). It only ever
@@ -500,10 +507,11 @@ decision, so Claude Code's normal permission prompts and your own allow/deny rul
 before. It is regex lexing in stdlib Python — a guardrail against habitual commands, not a sandbox.
 Its tests: `python hooks/git_guard.py --selftest`.
 
-**The card and the main context meter (`hooks/card.py`, `hooks/meter.py`).** Three more hooks run in your
-own session, all through the `dk hook` launcher that `/delegate-kit:setup` installs (they do nothing until
-you have run setup, and they fail open: an error prints nothing and never blocks a tool call). **After
-upgrading the plugin, rerun `/delegate-kit:setup`**; until then the new hooks are silent no-ops.
+**The card and the main context meter (`hooks/card.py`, `hooks/meter.py`).** Two more hook scripts run in your
+own session, wired by your harness's hook/extension mechanism (on the Claude Code line: through the
+`dk hook` launcher installed by setup; they fail open: an error prints nothing and never blocks a tool
+call). `meter.py` keeps its state under `$KIMCHI_DK_DIR/state/` when that variable is set — the same
+location `dk events` reads.
 
 - **The card.** On `SessionStart` (`startup`, `clear`, `compact`; not `resume`, whose transcript already holds the card) the plugin adds
   [`hooks/card.md`](hooks/card.md) to the main agent's context: under 250 tokens (about 190) of delegation rules the agent
@@ -515,11 +523,14 @@ upgrading the plugin, rerun `/delegate-kit:setup`**; until then the new hooks ar
   `.delegate-kit/` and offer `/compact` or a fresh session), then a short repeat every further 150k. Levels reset
   after a compaction. It fires on `UserPromptSubmit`, after an `Agent`/`Task` launch, and (in-process, no extra
   process) inside the git guard on `Bash` calls, where the guard decision is always computed and written first
-  so the meter can never change a deny. Every nudge is appended to `~/.claude/delegate-kit/state/events.jsonl`.
-- **Knobs and kill switches** in `~/.claude/delegate-kit/config.json` (written once by setup, never
+  so the meter can never change a deny. Every nudge is appended to the kit's `state/events.jsonl` (under `$KIMCHI_DK_DIR` when set; the
+  Claude Code default is `~/.claude/delegate-kit/state/events.jsonl`).
+- **Knobs and kill switches** in the kit's `config.json` (`$KIMCHI_DK_DIR/config.json`, default
+  `~/.local/share/kimchi/delegate-kit/config.json`; `~/.claude/delegate-kit/config.json` on the Claude
+  Code line — written once by setup there, never
   overwritten): `card.enabled` (default `true`), `meter.main.enabled` (`true`), `meter.main.delegate_at` (200000),
   `meter.main.compact_at` (300000), `meter.main.repeat_every` (150000). Delete the file's keys to get the
-  defaults back, or remove the hook entries from `hooks/hooks.json` in your own fork to drop a hook entirely.
+  defaults back, or remove the hook entries from your harness's hook configuration to drop a hook entirely.
 - **Cost.** The in-process meter adds about **7 ms** to the median `Bash` hook (measured: git_guard run as a
   process on a 58 MB real transcript, Windows, 3 x 100 interleaved runs: p50 78-82 ms before, 85-90 ms after;
   the transcript is read from its last 128 KB only). The card and prompt hooks start one `sh` plus one
@@ -528,10 +539,13 @@ upgrading the plugin, rerun `/delegate-kit:setup`**; until then the new hooks ar
 
 Their tests: `python hooks/card.py --selftest`, `python hooks/meter.py --selftest`.
 
-**`/delegate-kit:setup`** runs `bin/compose.py`, which writes the composed agent definitions to
-`~/.claude/agents/` (backing up anything it overwrites to `~/.claude/agents/.delegate-kit-backup`)
-and copies `partition.py`, `bench.py`, `squash.py`, the hook scripts (`meter.py`, `card.py`, `card.md`) and a `dk` launcher to
-`~/.claude/delegate-kit/bin/`. Both move under `$CLAUDE_CONFIG_DIR` if you set it.
+**`/delegate-kit:setup`** runs `bin/compose.py` (also `dk compose` in the Kimchi port): it writes the composed
+agent definitions into the agents dir you pass with `--agents-dir` (default `<project>/.kimchi/agents` when
+that exists), backing up anything it overwrites to `.delegate-kit-backup/` beside them and recording its choices in
+`.delegate-kit-stamp.json` (including the sticky director model). Integration fragments and state live under
+`$KIMCHI_DK_DIR` (default `~/.local/share/kimchi/delegate-kit`); on the Claude Code line, setup writes to
+`~/.claude/agents/` and `~/.claude/delegate-kit/bin/` (under `$CLAUDE_CONFIG_DIR` if set) instead. The
+composed tool names are kept as-is from the templates — see [KIMCHI-PORT.md](KIMCHI-PORT.md).
 
 **`/delegate-kit:director on|off`** edits one key, `agent`, in the project's
 `.claude/settings.local.json` (merged, never overwritten; refuses to touch a file it cannot parse

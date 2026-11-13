@@ -8,14 +8,17 @@ anywhere other than your own machine. Its scripts (`bin/`, `hooks/`) use only th
 standard library and make no network requests; none of them opens a socket or imports an HTTP
 client.
 
-**What it writes, all locally**
+**What it writes, all locally** (the Kimchi port locations; the Claude Code line writes
+  the same kinds of things under `~/.claude`, moving with `$CLAUDE_CONFIG_DIR`)
 
-- `~/.claude/agents/*.md` (and a `.delegate-kit-backup/` of anything it overwrote, plus a
-  `.delegate-kit-stamp.json`) when you run `/delegate-kit:setup`.
-- `~/.claude/delegate-kit/bin/` (`partition.py`, `bench.py`, `squash.py`, a `dk` launcher) when
-  you run `/delegate-kit:setup`. Both locations move under `$CLAUDE_CONFIG_DIR` if you set it.
-- `.claude/settings.local.json` in your project, only when you run `/delegate-kit:director on`
-  or `off` (it adds or removes one `agent` key).
+- Agent definitions in the agents dir you compose into (`<project>/.kimchi/agents` by default,
+  or what `--agents-dir` names), plus a `.delegate-kit-backup/` of anything it overwrote and a
+  `.delegate-kit-stamp.json`, when you run compose (`/delegate-kit:setup`, or `dk compose`).
+- `$KIMCHI_DK_DIR/` (default `~/.local/share/kimchi/delegate-kit/`): integration fragments,
+  `calibration.json` (written by `dk partition calibrate`), `config.json`, and
+  `state/` (meter state and `events.jsonl`) when a size-meter hook is wired.
+- `.claude/settings.local.json` (Claude Code line) in your project, only when you run
+  `/delegate-kit:director on` or `off` (it adds or removes one `agent` key).
 - `.delegate-kit/` in your project: run artifacts (plans, partition maps, caches) written by
   the director and the partition tooling.
 
