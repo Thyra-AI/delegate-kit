@@ -333,7 +333,7 @@ def main() -> int:
         nargs="*",
         default=None,
         help="fragment directories, later ones override earlier by fragment name "
-        "(default: $KIMCHI_DK_DIR/integrations)",
+        "(default: <this kit>/integrations, then $KIMCHI_DK_DIR/integrations on top)",
     )
     ap.add_argument("--enable", default="", help="comma-separated fragment names ('' = none)")
     ap.add_argument("--list", action="store_true", help="print discoverable fragments as JSON")

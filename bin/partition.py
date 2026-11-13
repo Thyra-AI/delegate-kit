@@ -1473,8 +1473,6 @@ def check_after(plan, base, root, stats=None):
     if stats is not None:
         stats.clear()
         stats[None] = {"commits": 0, "unplanned": 0, "collisions": 0}
-        for tag in tag_cluster.values():
-            pass  # cluster ids, not tags; tag keys are created below
         for tag in tag_cluster:
             stats.setdefault(tag, {"commits": 0, "unplanned": 0, "collisions": 0})
     touched = collections.defaultdict(lambda: collections.defaultdict(list))

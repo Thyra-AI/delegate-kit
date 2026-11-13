@@ -21,6 +21,21 @@ and `hooks/git_guard.py`.
 `calibration.json`, `state/`, templates and the ledger. The launcher sets it when unset;
 every ported script honours it.
 
+## Decisions
+
+- **D1 (config surface): the Kimchi default root beats the Claude default.** With nothing set,
+  `hooks/meter.py`, `bin/events.py` and `bin/compose.py` all resolve
+  `~/.local/share/kimchi/delegate-kit` — writer and readers agree out of the box. Precedence:
+  `$KIMCHI_DK_DIR` always wins; an explicit `$CLAUDE_CONFIG_DIR` (the Claude Code override) goes
+  to `$CLAUDE_CONFIG_DIR/delegate-kit`; only then the Kimchi default. The earlier arrangement
+  (`~/.claude/delegate-kit` as the bare fallback) had the meter's writer and the `dk`
+  readers landing in different trees with nothing set.
+- **D2 (wiring surface): no Claude hook wiring on this branch.** `hooks/hooks.json` carries no
+  `PreToolUse` entry: the ported guard takes a command line, not a Claude payload, and a hook
+  that exits 2 on every call while denying nothing is worse than no hook. Wire
+  `dk git-guard -- '<command line>'` wherever your harness gates subagent shell calls
+  (the Claude Code line keeps the payload-hook form). `bin/check.py` pins both decisions.
+
 ## Port notes
 
 - `partition`, `squash`: ported as-is, paths re-based (`~/.claude/delegate-kit` → `$KIMCHI_DK_DIR`).

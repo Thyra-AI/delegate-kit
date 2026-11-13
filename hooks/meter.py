@@ -17,8 +17,9 @@ Importable: main_nudge(payload) -> str | None   (main-agent ladder; never raises
 State  <kit>/state/<agent_id | main-<session_id>>.json  (atomic writes, pruned after 7 days)
 Events <kit>/state/events.jsonl  (one line per nudge / deny)
 Config <kit>/config.json         (defaults when missing or invalid; every flag is a kill switch)
-<kit> is $KIMCHI_DK_DIR when set (the Kimchi port's base dir, default ~/.local/share/kimchi/delegate-kit
-— it is what `dk events` reads), else <config>/delegate-kit where <config> is $CLAUDE_CONFIG_DIR or ~/.claude.
+<kit> is $KIMCHI_DK_DIR when set; else $CLAUDE_CONFIG_DIR/delegate-kit when THAT is set (the Claude
+Code override); else the Kimchi default ~/.local/share/kimchi/delegate-kit — the same default root
+events.py and compose.py use, so writer and reader agree with no environment tuning.
 """
 import json
 import os
@@ -49,18 +50,17 @@ DENY_REASON = ("Size budget reached: only single commands are allowed now - `git
 
 # ------------------------------------------------------------------ paths, config, state
 
-def config_dir():
-    return os.environ.get("CLAUDE_CONFIG_DIR", "").strip() or os.path.join(os.path.expanduser("~"), ".claude")
-
-
 def kit_dir():
-    """Where state/events/config live. $KIMCHI_DK_DIR wins (the writer must agree with the
-    reader, `dk events`, which reads $KIMCHI_DK_DIR/state/events.jsonl); otherwise the
-    classic Claude location, <config>/delegate-kit."""
+    """Where state/events/config live. $KIMCHI_DK_DIR wins; an explicit $CLAUDE_CONFIG_DIR is the
+    Claude Code override; otherwise the Kimchi default shared with `dk events` and `dk compose`
+    (~/.local/share/kimchi/delegate-kit) — the writer and the readers must agree with nothing set."""
     env = os.environ.get("KIMCHI_DK_DIR", "").strip()
     if env:
-        return os.path.join(env)
-    return os.path.join(config_dir(), "delegate-kit")
+        return env
+    env = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if env:
+        return os.path.join(env, "delegate-kit")
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "kimchi", "delegate-kit")
 
 
 def state_dir():

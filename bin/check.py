@@ -50,7 +50,6 @@ import json
 import math
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -64,7 +63,6 @@ SCRIPTS = ("partition", "bench", "squash", "events")
 VOLATILE = re.compile(r"\{\{|\$\{|%\(|\buuid\b|\bdatetime\b|\btime\.time\b|<timestamp>", re.I)
 
 failures = []
-skipped = []  # checks that could not run here; a skip is never a pass (see --allow-skip)
 
 
 def all_integrations():
@@ -75,7 +73,8 @@ def all_integrations():
 
 def compose_into(outdir, enable=None):
     """Compose with the ported CLI: --agents-dir selects the target, --integrations points
-    at the repo's fragments (compose's default is $KIMCHI_DK_DIR/integrations, user-level)."""
+    at the repo's fragments (compose's own default is <kit>/integrations plus
+    $KIMCHI_DK_DIR/integrations on top; the test pins the repo dir explicitly)."""
     cmd = [sys.executable, str(ROOT / "bin" / "compose.py"), "--agents-dir", str(outdir),
            "--integrations", str(ROOT / "integrations")]
     if enable:
@@ -492,13 +491,6 @@ def main():
         for f in failures:
             print("  - " + f)
         return 1
-    if skipped:
-        for note in skipped:
-            print("SKIPPED: " + note)
-        if "--allow-skip" not in sys.argv[1:]:
-            print("FAIL: %d check(s) could not run; pass --allow-skip" % len(skipped))
-            return 1
-        print("WARNING: passing with skipped checks (--allow-skip); this is NOT a full pass")
     print("ok: composition is deterministic; every agent has a real tools: grant; the roster ships; "
           "the executer backstop is up; the git guard scans argv with quoting intact; events/meter "
           "locations agree; the director model is selectable and sticky")
