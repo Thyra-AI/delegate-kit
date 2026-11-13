@@ -17,13 +17,17 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def _config_dir():
-    return os.environ.get("CLAUDE_CONFIG_DIR", "").strip() or os.path.join(os.path.expanduser("~"), ".claude")
+def _kit_dir():
+    """Same rule as meter.py (KIMCHI-PORT.md D1): $KIMCHI_DK_DIR, else the Kimchi default."""
+    env = os.environ.get("KIMCHI_DK_DIR", "").strip()
+    if env:
+        return env
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "kimchi", "delegate-kit")
 
 
 def card_enabled():
     try:
-        with open(os.path.join(_config_dir(), "delegate-kit", "config.json"), encoding="utf-8") as fh:
+        with open(os.path.join(_kit_dir(), "config.json"), encoding="utf-8") as fh:
             v = json.load(fh)["card"]["enabled"]
         return v if isinstance(v, bool) else True
     except Exception:
@@ -68,9 +72,10 @@ def selftest():
             bad.append(what)
 
     with tempfile.TemporaryDirectory() as tmp:
-        env = dict(os.environ, CLAUDE_CONFIG_DIR=tmp)
-        kit = os.path.join(tmp, "delegate-kit")
-        os.makedirs(kit)
+        env = dict(os.environ, KIMCHI_DK_DIR=tmp)
+        env.pop("CLAUDE_CONFIG_DIR", None)
+        kit = tmp
+        os.makedirs(kit, exist_ok=True)
 
         def run(payload, raw=None):
             r = subprocess.run([sys.executable, "-S", os.path.abspath(__file__)],

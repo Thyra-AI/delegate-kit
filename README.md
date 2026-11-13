@@ -330,7 +330,7 @@ The fix is to scope and size the work at planning time. The sizing target is **a
 | L3 | 150k context | context-growing tools are denied ("Size budget reached"); only edits to files it already touched and single `git status`, `git diff --stat|--name-only|--name-status` (optionally `--cached`), `git log -1` (or `-n` up to 5), `git add <explicit file paths>`, `git commit -m` commands remain (no `&&`, `cd`, heredoc, `$()`, `-a`, globs, directories) |
 | backstop | `maxTurns: 150` | native stop; the parent gets no report, so read `git log` |
 
-A `SIZE-HANDBACK` report (done / remaining with `path:line` anchors / commits / unverified) tells the orchestrator to spawn a **fresh** executer with the remaining list under the same `[Wn]` tag, never to resume the old one. Thresholds and the kill switch live in the kit's `config.json` (`$KIMCHI_DK_DIR/config.json`; with it unset, `$CLAUDE_CONFIG_DIR/delegate-kit/config.json` if that is set, else `~/.local/share/kimchi/delegate-kit/config.json`): `meter.executer.{enabled, commit_every_calls, wrapup_calls, wrapup_tokens, stop_tokens}` (defaults 40, 60, 120000, 150000). Set `"meter": {"executer": {"enabled": false}}` to turn the nudges and the L3 gate off; `maxTurns` stays.
+A `SIZE-HANDBACK` report (done / remaining with `path:line` anchors / commits / unverified) tells the orchestrator to spawn a **fresh** executer with the remaining list under the same `[Wn]` tag, never to resume the old one. Thresholds and the kill switch live in the kit's `config.json` (`$KIMCHI_DK_DIR/config.json`, default `~/.local/share/kimchi/delegate-kit/config.json`): `meter.executer.{enabled, commit_every_calls, wrapup_calls, wrapup_tokens, stop_tokens}` (defaults 40, 60, 120000, 150000). Set `"meter": {"executer": {"enabled": false}}` to turn the nudges and the L3 gate off; `maxTurns` stays.
 
 **The procedure, in brief** (the `/subagents` skill has the full version, and the director follows it too):
 
@@ -524,9 +524,8 @@ location `dk events` reads.
   after a compaction. It fires on `UserPromptSubmit`, after an `Agent`/`Task` launch, and (in-process, no extra
   process) inside the git guard on `Bash` calls, where the guard decision is always computed and written first
   so the meter can never change a deny. Every nudge is appended to the kit's `state/events.jsonl` (under `$KIMCHI_DK_DIR` when set; else
-  `$CLAUDE_CONFIG_DIR/delegate-kit/state/` if that is set; else `~/.local/share/kimchi/delegate-kit/state/`).
-- **Knobs and kill switches** in the kit's `config.json` (`$KIMCHI_DK_DIR/config.json`, else
-  `$CLAUDE_CONFIG_DIR/delegate-kit/config.json` if that is set, else
+  `~/.local/share/kimchi/delegate-kit/state/`).
+- **Knobs and kill switches** in the kit's `config.json` (`$KIMCHI_DK_DIR/config.json`, default
   `~/.local/share/kimchi/delegate-kit/config.json` — written once, never
   overwritten): `card.enabled` (default `true`), `meter.main.enabled` (`true`), `meter.main.delegate_at` (200000),
   `meter.main.compact_at` (300000), `meter.main.repeat_every` (150000). Delete the file's keys to get the

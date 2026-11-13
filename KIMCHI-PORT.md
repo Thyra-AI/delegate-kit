@@ -23,18 +23,22 @@ every ported script honours it.
 
 ## Decisions
 
-- **D1 (config surface): the Kimchi default root beats the Claude default.** With nothing set,
-  `hooks/meter.py`, `bin/events.py` and `bin/compose.py` all resolve
-  `~/.local/share/kimchi/delegate-kit` — writer and readers agree out of the box. Precedence:
-  `$KIMCHI_DK_DIR` always wins; an explicit `$CLAUDE_CONFIG_DIR` (the Claude Code override) goes
-  to `$CLAUDE_CONFIG_DIR/delegate-kit`; only then the Kimchi default. The earlier arrangement
-  (`~/.claude/delegate-kit` as the bare fallback) had the meter's writer and the `dk`
-  readers landing in different trees with nothing set.
+- **D1 (config surface): one knob, one root.** Every ported script — `meter.py`, `card.py`,
+  `events.py`, `compose.py` — resolves exactly `$KIMCHI_DK_DIR`, else
+  `~/.local/share/kimchi/delegate-kit`. No `$CLAUDE_CONFIG_DIR` half-override: an env var only the
+  writer honoured would split `state/events.jsonl` and `config.json` from the readers (and only
+  `meter.py` honouring it would split `card.enabled` from `meter.*` inside one config.json).
+  Writers and readers agree with nothing set.
 - **D2 (wiring surface): no Claude hook wiring on this branch.** `hooks/hooks.json` carries no
   `PreToolUse` entry: the ported guard takes a command line, not a Claude payload, and a hook
   that exits 2 on every call while denying nothing is worse than no hook. Wire
   `dk git-guard -- '<command line>'` wherever your harness gates subagent shell calls
   (the Claude Code line keeps the payload-hook form). `bin/check.py` pins both decisions.
+- **D3 (check CLI surface): no `--allow-skip`, no skips.** The ported `bin/check.py` has no check
+  that can fail to run (the physical `sh`/`dk` launcher probes lived in the removed Claude
+  instal/hook checks), so the `skipped` list, its FAIL/WARNING-on-skip branches and the
+  `--allow-skip` flag were removed rather than kept as dead code. A change here makes
+  `bin/check.py` either pass or fail — nothing in between.
 
 ## Port notes
 

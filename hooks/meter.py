@@ -17,9 +17,9 @@ Importable: main_nudge(payload) -> str | None   (main-agent ladder; never raises
 State  <kit>/state/<agent_id | main-<session_id>>.json  (atomic writes, pruned after 7 days)
 Events <kit>/state/events.jsonl  (one line per nudge / deny)
 Config <kit>/config.json         (defaults when missing or invalid; every flag is a kill switch)
-<kit> is $KIMCHI_DK_DIR when set; else $CLAUDE_CONFIG_DIR/delegate-kit when THAT is set (the Claude
-Code override); else the Kimchi default ~/.local/share/kimchi/delegate-kit — the same default root
-events.py and compose.py use, so writer and reader agree with no environment tuning.
+<kit> is $KIMCHI_DK_DIR when set; else the Kimchi default ~/.local/share/kimchi/delegate-kit — the
+same rule events.py, compose.py and card.py use, so every reader and writer lands in one tree with
+nothing set (KIMCHI-PORT.md, decision D1: one knob, no CLAUDE_CONFIG_DIR half-override).
 """
 import json
 import os
@@ -51,15 +51,12 @@ DENY_REASON = ("Size budget reached: only single commands are allowed now - `git
 # ------------------------------------------------------------------ paths, config, state
 
 def kit_dir():
-    """Where state/events/config live. $KIMCHI_DK_DIR wins; an explicit $CLAUDE_CONFIG_DIR is the
-    Claude Code override; otherwise the Kimchi default shared with `dk events` and `dk compose`
-    (~/.local/share/kimchi/delegate-kit) — the writer and the readers must agree with nothing set."""
+    """Where state/events/config live. $KIMCHI_DK_DIR when set; otherwise the Kimchi default shared
+    with `dk events`, `dk compose` and card.py (~/.local/share/kimchi/delegate-kit) — every reader
+    and writer agrees with nothing set."""
     env = os.environ.get("KIMCHI_DK_DIR", "").strip()
     if env:
         return env
-    env = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
-    if env:
-        return os.path.join(env, "delegate-kit")
     return os.path.join(os.path.expanduser("~"), ".local", "share", "kimchi", "delegate-kit")
 
 
