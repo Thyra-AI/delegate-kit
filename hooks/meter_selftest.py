@@ -30,7 +30,8 @@ def selftest(mod=None):
             print("FAIL %s %s" % (name, detail))
 
     tmp = tempfile.mkdtemp(prefix="meter-selftest-")
-    os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(tmp, "cfg")
+    os.environ["KIMCHI_DK_DIR"] = os.path.join(tmp, "kit")
+    os.environ.pop("CLAUDE_CONFIG_DIR", None)  # no longer honoured (D1); the kit root is one knob
     sd = state_dir()
 
     def asst(mid, inp=0, cc=0, cr=0, out=1, side=False, model="claude-sonnet-x", final=False):

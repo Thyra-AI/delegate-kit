@@ -45,6 +45,9 @@ What is guarded here (the port's version of the original Claude-plugin checks):
 
 `bench` transcript summarising is unported (needs a Kimchi transcript adapter), so the
 bench checks stay aimed at the Claude-format transcripts the repo still ships.
+
+CLI surface note: there is no `--allow-skip` and no SKIPPED state — every check here either
+passes or fails (recorded as KIMCHI-PORT.md decision D3).
 """
 import json
 import math

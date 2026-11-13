@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "D=\"$CLAUDE_CONFIG_DIR\"; [ -n \"$D\" ] || D=\"$HOME/.claude\"; [ -f \"$D/delegate-kit/bin/dk\" ] || exit 0; sh \"$D/delegate-kit/bin/dk\" hook card 2>/dev/null || exit 0"
+            "command": "D=\"$KIMCHI_DK_DIR\"; [ -n \"$D\" ] || D=\"$HOME/.local/share/kimchi/delegate-kit\"; [ -f \"$D/bin/dk\" ] || exit 0; sh \"$D/bin/dk\" hook card 2>/dev/null || exit 0"
           }
         ]
       }
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "D=\"$CLAUDE_CONFIG_DIR\"; [ -n \"$D\" ] || D=\"$HOME/.claude\"; [ -f \"$D/delegate-kit/bin/dk\" ] || exit 0; sh \"$D/delegate-kit/bin/dk\" hook meter --role main 2>/dev/null || exit 0"
+            "command": "D=\"$KIMCHI_DK_DIR\"; [ -n \"$D\" ] || D=\"$HOME/.local/share/kimchi/delegate-kit\"; [ -f \"$D/bin/dk\" ] || exit 0; sh \"$D/bin/dk\" hook meter --role main 2>/dev/null || exit 0"
           }
         ]
       }
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "D=\"$CLAUDE_CONFIG_DIR\"; [ -n \"$D\" ] || D=\"$HOME/.claude\"; [ -f \"$D/delegate-kit/bin/dk\" ] || exit 0; sh \"$D/delegate-kit/bin/dk\" hook meter --role main 2>/dev/null || exit 0"
+            "command": "D=\"$KIMCHI_DK_DIR\"; [ -n \"$D\" ] || D=\"$HOME/.local/share/kimchi/delegate-kit\"; [ -f \"$D/bin/dk\" ] || exit 0; sh \"$D/bin/dk\" hook meter --role main 2>/dev/null || exit 0"
           }
         ]
       }
