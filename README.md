@@ -596,7 +596,8 @@ delegate-kit/
 │   └── director.md          # /delegate-kit:director — director mode on/off for a project
 └── skills/
     └── subagents/
-        └── SKILL.md         # the /subagents delegation playbook
+        ├── SKILL.md         # the /subagents delegation playbook
+        └── partition.md     # reference: partition procedure, pipelining, git guard
 ```
 
 Note there is no `agents/` directory: composed definitions are installed to `~/.claude/agents/`, so
