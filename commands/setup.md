@@ -129,7 +129,8 @@ Then run the second command without `--dry-run`. It prints every path it wrote; 
 If you installed for Kimchi, tell the user: restart Kimchi; the fleet is the `subagents` skill plus
 `/delegate-kit-run <objective>`, and the main session is the director; `researcher` now replaces Kimchi's built-in
 Researcher; a git guard extension blocks pushes and destructive git in subagents; what was moved to the backup
-folder. The size meter, focus, session card and `dk bench` are Claude Code only for now.
+folder; and the permission rule compose printed, which lets agents run `dk partition` without being stopped. Don't edit
+Kimchi's `permissions.json` unless the user asks for it. The size meter, focus, session card and `dk bench` are Claude Code only for now.
 
 For Claude Code, tell the user:
 

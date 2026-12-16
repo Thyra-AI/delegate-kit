@@ -91,6 +91,7 @@ class HostProfile:
     # (text as written for Claude, text for this host), applied to composed agents and skill text.
     text: tuple = ()
     notes: dict = field(default_factory=dict)  # agent -> text appended to its prompt
+    allow_rule: str = ""  # permission rule agents need to run `dk`; printed for the user, never written
     mcp_note: str = ""  # goes before a fragment's prose when it grants MCP tools; {server} is filled in
 
 
@@ -162,6 +163,9 @@ KIMCHI = HostProfile(
         ),
     },
     notes={
+        "partitioner": "- If a permission check blocks `dk`, stop and report the exact command and the message. Never write "
+                       "`partition.json` or `schedule.json` by hand instead, and don't read the script to imitate it: "
+                       "the caller can get the command approved.",
         "executer": "- A `bash` call is stopped after 120 seconds unless you pass `timeout` (in seconds). Pass one for "
                     "builds and test suites; if a call timed out, raise it rather than retrying as is.\n"
                     "- Nothing measures your context here, so the size-budget notes never arrive. Keep the budget "
@@ -171,6 +175,7 @@ KIMCHI = HostProfile(
                         "for builds and test suites; if a call timed out, raise it rather than retrying as is.\n"
                         "- `dk bench` and calibration are not available here. If asked for them, say so.",
     },
+    allow_rule=f"bash(sh {KIT_TEXT}/bin/dk partition *)",
     mcp_note="On this harness the whole `{server}` MCP server is one tool, `mcp__{server}` (the name may carry a "
              'prefix). Call it with `{{ tool: "<name>", args: {{ ... }} }}`; the calls below give the name and arguments.',
 )
@@ -1026,6 +1031,9 @@ def main() -> int:
                 "link or copy it there if agents can't find it.",
                 file=sys.stderr,
             )
+    if host.allow_rule and launcher:
+        print(f"optional: {host.title} may stop agents from running `dk partition`, which wide work needs. To allow it, add "
+              f"this to \"allow\" in {posix(config / 'permissions.json')}:\n  {json.dumps(render_text(host.allow_rule, host, config))}")
     print(f"Restart {host.title} (or start a new session) for the changes to load.")
     return 0
 

@@ -73,7 +73,7 @@ Reports are short: ~15 lines, ~25 for researcher, ~60 for the thinkers. For more
 
 **Pushes run in this session.** A guard blocks pushes and destructive git in subagents; they report `ready to push: <branch> @ <sha>`. Push only when the user has asked for it. If an agent reports a block, don't help it work around it.
 
-**Permissions.** A subagent's calls follow this session's permission mode, and any question comes to the user here.
+**Permissions.** A subagent's calls follow this session's permission mode, and any question comes to the user here. Kimchi may stop a subagent from running the kit's `dk` script, because it lives outside the project. If one reports that, ask the user to approve the command, then run it yourself or spawn the agent again. Never accept a schedule that `dk` did not write.
 
 ## Whole objectives
 

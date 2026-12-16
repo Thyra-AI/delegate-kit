@@ -87,6 +87,14 @@ It installs into `~/.config/kimchi/harness` (or `$KIMCHI_CODING_AGENT_DIR`). Res
 | `extensions/delegate-kit-guard.js` | the git guard: blocks pushes and destructive git in subagents, never in your session |
 | `delegate-kit/` | the `dk` launcher and its scripts, `backup/`, and the list of installed files |
 
+Outside the project folder, Kimchi's safety check may stop an agent from running the partition planner. In an interactive
+session you are asked. To allow it for good, add this to `"allow"` in `~/.config/kimchi/harness/permissions.json`
+(setup prints it with your path and never edits that file):
+
+```
+"bash(sh ~/.config/kimchi/harness/delegate-kit/bin/dk partition *)"
+```
+
 Anything of yours at those paths is moved to `delegate-kit/backup/` first. To uninstall, delete the files listed in
 `delegate-kit/installed.json`, then the `delegate-kit/` folder.
 

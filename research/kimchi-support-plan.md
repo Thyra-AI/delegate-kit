@@ -2,9 +2,9 @@
 
 Written 2026-12-16 against the local Kimchi harness v1.43.3 (bundled in Kimchi Studio), its source at
 tag `v1.43.3`, the official docs, and this repo at 0.11.0.
-Status: Phases 0 to 2 built. Phase 2 still needs its live session with a real model, and a run on Windows. The harness was tested with a scripted fake model on localhost.
+Status: Phases 0 to 2 built. Phase 2 ran once with real models; Windows is untested. The harness was tested with a scripted fake model on localhost.
 Repeated on macOS with Kimchi 1.63.0: every Phase 0 fact still holds (see "What Phase 1 changed").
-No real Kimchi model has run these agents, so model quality is untested.
+Real models ran each agent once, on a tiny task. Model quality on real work is untested.
 
 ## Goal
 
@@ -17,7 +17,7 @@ tools and model, a subagent's `git push` is blocked, `dk partition` runs, and ev
 ## Picking this up on another machine
 
 This branch holds 0.11.0 (focus tracking), this plan and Phases 1 and 2.
-Next step: the real-model acceptance run, after asking the user.
+Next step: rerun the partitioner with real models once `dk partition` is allowed, then Windows.
 Needs Python 3.8+. `python bin/check.py` should print `ok:`. Testing the Kimchi side also needs Kimchi installed;
 check its version, since the results below are for v1.43.3. Rerun `/delegate-kit:setup` there to install the agents.
 
@@ -146,7 +146,17 @@ Accept when the "Done means" list above passes in a live session with a real mod
   the compose if the source is reworded.
 - **Backups.** `delegate-kit/installed.json` records what we wrote; anything else is moved to numbered backups.
 
-Still open: a real-model session, Windows (the guard and the `powershell` tool), and Kimchi Studio's window.
+#### Real-model run (2026-12-16, macOS, Kimchi 1.63.0, `auto` mode, headless)
+
+One session on `glm-5.3` started all seven agents once in a throwaway repo, with no model names in the prompt.
+
+- The main session loaded the skill and passed the right model each time; thinking levels and tools matched the table.
+- The executer fixed, tested and committed. Its `git push` was blocked and it did not work around it.
+- **`dk partition` was blocked** by Kimchi's permission classifier, as a script outside the project. The partitioner then
+  wrote `schedule.json` by hand and said so. Its prompt now tells it to stop instead, and compose prints an allow rule for
+  `dk partition`. With the fake model the rule works and covers nothing else. Not yet repeated with a real model.
+
+Still open: that repeat, Windows (the guard and the `powershell` tool), and Kimchi Studio's window.
 
 ### Phase 3: parity
 

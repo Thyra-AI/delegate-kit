@@ -152,7 +152,7 @@ def run_kimchi(kimchi, scripts, write_agents, timeout=TIMEOUT, prompt="SCRIPT:MA
             run = subprocess.run(
                 [kimchi, "-p", "--approve", "--no-auto-update", "--model", "mock/main",
                  *(args or ("--session-dir", str(Path(tmp) / "sessions"))), "--allow-tool", "bash(echo *)", prompt],
-                cwd=root, env=dict(os.environ, KIMCHI_PERMISSIONS="yolo", **(env or {})), capture_output=True, text=True, encoding="utf-8", errors="replace",
+                cwd=root, env={**os.environ, "KIMCHI_PERMISSIONS": "yolo", **(env or {})}, capture_output=True, text=True, encoding="utf-8", errors="replace",
                 stdin=subprocess.DEVNULL, timeout=timeout)
             stderr = run.stderr
         except subprocess.TimeoutExpired:

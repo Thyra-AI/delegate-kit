@@ -1019,6 +1019,25 @@ def check_kimchi_live_install(probe, kimchi):
                     failures.append("--live %s: the push in %s should %s: %s" % (label, script, "be blocked" if blocked else "run", results[:300]))
             return seen, stderr
 
+        # The allow rule compose suggests lets an agent run `dk partition`, and nothing else.
+        rule = re.search(r'^  ("bash\(.*")$', r.stdout, re.M)
+        if not rule:
+            failures.append("--live: compose did not print the permission rule for dk partition")
+            return
+        rules = home / ".config/kimchi/harness/permissions.json"
+        rules.write_text('{"allow": ["write", %s]}' % rule.group(1), encoding="utf-8")
+        dk = "sh ~/.config/kimchi/harness/delegate-kit/bin/dk "
+        wus = '[{"id": "W1", "kind": "apply", "seeds": {"paths": ["a.py"]}}]'
+        seen = probe.run_kimchi(kimchi, {
+            "MAIN": [probe.agent("partitioner", "DK", model="mock/call")],
+            "DK": [("write", {"path": "wus.json", "content": wus}),
+                   probe.bash("cd . && " + dk + "partition auto --wu wus.json --out-dir out"), probe.bash("sh ./other.sh")],
+        }, lambda folder: None, env=dict(env, KIMCHI_PERMISSIONS="auto"))[0]
+        rules.unlink()
+        got = ([item["results"] for item in seen if item["script"] == "DK"] or [[]])[-1]
+        if len(got) != 3 or "1 WUs -> 1 clusters" not in got[1] or "Blocked" not in got[2]:
+            failures.append("--live: with the suggested rule, dk partition should run and other scripts should not: %s" % got)
+
         saved = Path(tmp) / "sessions"
         seen, _ = run("saved session", {"MAIN": False, "SUB": True}, args=("--session-dir", str(saved)))
         if not seen or "delegate-kit subagent fleet" not in seen[0]["system"]:
