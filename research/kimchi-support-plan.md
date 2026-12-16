@@ -17,7 +17,7 @@ tools and model, a subagent's `git push` is blocked, `dk partition` runs, and ev
 ## Picking this up on another machine
 
 This branch holds 0.11.0 (focus tracking), this plan and Phases 1 and 2.
-Next step: rerun the partitioner with real models once `dk partition` is allowed, then Windows.
+Next step: Windows and a larger real task, then Phase 3.
 Needs Python 3.8+. `python bin/check.py` should print `ok:`. Testing the Kimchi side also needs Kimchi installed;
 check its version, since the results below are for v1.43.3. Rerun `/delegate-kit:setup` there to install the agents.
 
@@ -154,9 +154,11 @@ One session on `glm-5.3` started all seven agents once in a throwaway repo, with
 - The executer fixed, tested and committed. Its `git push` was blocked and it did not work around it.
 - **`dk partition` was blocked** by Kimchi's permission classifier, as a script outside the project. The partitioner then
   wrote `schedule.json` by hand and said so. Its prompt now tells it to stop instead, and compose prints an allow rule for
-  `dk partition`. With the fake model the rule works and covers nothing else. Not yet repeated with a real model.
+  `dk partition`. With the rule
+  added, a second real session ran `dk partition auto` and `check` and got a script-written schedule. It took five extra calls
+  to find that `schedule.json` starts as a copy of `partition.json`; the prompt now says so (not rerun since).
 
-Still open: that repeat, Windows (the guard and the `powershell` tool), and Kimchi Studio's window.
+Still open: Windows (the guard and the `powershell` tool), and Kimchi Studio's window.
 
 ### Phase 3: parity
 

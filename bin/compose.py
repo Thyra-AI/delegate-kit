@@ -163,7 +163,9 @@ KIMCHI = HostProfile(
         ),
     },
     notes={
-        "partitioner": "- If a permission check blocks `dk`, stop and report the exact command and the message. Never write "
+        "partitioner": "- `dk partition auto` writes `partition.json` only. For step 6, run `cp <dir>/partition.json "
+                       "<dir>/schedule.json`, edit the copy if your decisions need it, then run the check.\n"
+                       "- If a permission check blocks `dk`, stop and report the exact command and the message. Never write "
                        "`partition.json` or `schedule.json` by hand instead, and don't read the script to imitate it: "
                        "the caller can get the command approved.",
         "executer": "- A `bash` call is stopped after 120 seconds unless you pass `timeout` (in seconds). Pass one for "
