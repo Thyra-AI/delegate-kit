@@ -261,6 +261,12 @@ def config_dir() -> Path:
     return Path(os.path.abspath(path))  # hook paths must be absolute: agents run in any project dir
 
 
+def write_lf(path: Path, text: str) -> None:
+    """Write UTF-8 with LF endings everywhere (`Path.write_text(newline=)` needs Python 3.10; we support 3.8)."""
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+
+
 def posix(path) -> str:
     return str(path).replace("\\", "/")
 
@@ -375,7 +381,7 @@ def write_config_defaults(here: Path, config: Path) -> None:
         fmod = importlib.util.module_from_spec(fspec)
         fspec.loader.exec_module(fmod)
         defaults["focus"] = dict(fmod.FOCUS_DEFAULTS)
-    target.write_text(json.dumps(defaults, indent=2) + "\n", encoding="utf-8", newline="\n")
+    write_lf(target, json.dumps(defaults, indent=2) + "\n")
     print(f"wrote {target}")
 
 
@@ -401,7 +407,7 @@ def set_focus_auto(config: Path, value: str) -> None:
     focus["auto"] = value
     doc["focus"] = focus
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8", newline="\n")
+    write_lf(target, json.dumps(doc, indent=2) + "\n")
     print(f"focus.auto = {value} ({target})")
 
 
@@ -445,9 +451,7 @@ def install_scripts(here: Path, config: Path, dry_run: bool) -> Path | None:
         shutil.copyfile(here / "hooks" / name, dest / name)
         print(f"wrote {dest / name}")
     write_config_defaults(here, config)
-    launcher.write_text(
-        launcher_text(sys.executable or "python3", list(SCRIPTS)), encoding="utf-8", newline="\n"
-    )
+    write_lf(launcher, launcher_text(sys.executable or "python3", list(SCRIPTS)))
     launcher.chmod(launcher.stat().st_mode | stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
     print(f"wrote {launcher}")
     return launcher
@@ -594,7 +598,7 @@ def main() -> int:
         if target.exists() and not args.no_backup and target.read_text(encoding="utf-8") != text:
             backup.mkdir(parents=True, exist_ok=True)
             shutil.copy2(target, backup / template.name)
-        target.write_text(text, encoding="utf-8", newline="\n")
+        write_lf(target, text)
         written.append(target)
         print(f"wrote {target}  [{', '.join(applied) or 'no integrations'}]")
 

@@ -347,7 +347,7 @@ def check_hook_launcher(home, dk):
     with tempfile.TemporaryDirectory() as stale:  # a stale launcher (older dk, no `hook`) exits 2: still exit 0
         fake = Path(stale) / "delegate-kit" / "bin" / "dk"
         fake.parent.mkdir(parents=True)
-        fake.write_text("#!/bin/sh\necho dk: unknown command hook >&2\nexit 2\n", encoding="utf-8", newline="\n")
+        fake.write_bytes(b"#!/bin/sh\necho dk: unknown command hook >&2\nexit 2\n")
         for ev, entries in cmds.items():
             r = run(entries[0][1], dict(os.environ, CLAUDE_CONFIG_DIR=stale), payload)
             if r.returncode != 0 or r.stdout:

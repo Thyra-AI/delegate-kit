@@ -2488,6 +2488,7 @@ def selftest():
 
         base_files = {"README.md": "# Doc\n", "registry.txt": "base\n", "a.py": "a\n", "b.py": "b\n", "c.py": "c\n"}
         with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)  # git reports resolved paths; macOS's temp dir is behind a symlink
             integ = os.path.join(d, "int")
             head = new_repo(integ, base_files)
             wts = os.path.join(d, "wt")
