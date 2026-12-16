@@ -500,6 +500,49 @@ def selftest(mod=None):
     check("CLI main UserPromptSubmit JSON shape", j.get("hookSpecificOutput", {}).get("hookEventName") ==
           "UserPromptSubmit" and "~205k" in j["hookSpecificOutput"].get("additionalContext", ""), out)
 
+    # --- focus wiring: on_prompt text ahead of the meter text; PostToolUse Agent|Task ticks; 300k nudge names focus.md
+    if os.path.isfile(os.path.join(here, "focus.py")):
+        fproj = os.path.join(tmp, "fproj")
+        os.makedirs(fproj)
+        fold = os.environ.get("CLAUDE_PROJECT_DIR")
+        os.environ["CLAUDE_PROJECT_DIR"] = fproj
+        try:
+            ftp = write(os.path.join(tmp, "focus-t.jsonl"), [asst("f", 0, 0, 350000)])
+            fp = {"hook_event_name": "UserPromptSubmit", "session_id": "fm1", "cwd": fproj, "transcript_path": ftp,
+                  "prompt": "/delegate-kit:focus tidy the module"}
+            r = run(fp, "main")
+            ctx = r["hookSpecificOutput"]["additionalContext"] if r else ""
+            check("focus: UserPromptSubmit emits T-START", "[FOCUS] Task tracking is ON." in ctx and "tidy the module" in ctx, ctx[:80])
+            check("focus: meter text follows the focus text and names focus.md",
+                  ctx.find("[FOCUS]") == 0 and ctx.find("context meter") > ctx.find("FOCUS RULES")
+                  and ".delegate-kit/focus.md (done" in ctx, ctx[-300:])
+            try:
+                run(dict(fp, prompt=12), "main")
+                raised = False
+            except Exception:
+                raised = True
+            check("focus: UserPromptSubmit never raises on a junk prompt", not raised)
+            with open(os.path.join(fproj, ".delegate-kit", "focus.md"), "w", encoding="utf-8") as fh:
+                fh.write("# FOCUS\n## Done when\n- `ok` passes\n## Plan\n- [>] 1. do a\n"
+                         '- [ ] LAST. Check every "Done when" line; evidence = proof for each\n'
+                         "## Now\ndo a\n## Parked\n## Failures\n## Ask\n")
+            pt = {"hook_event_name": "PostToolUse", "session_id": "fm1", "cwd": fproj, "tool_name": "Agent",
+                  "tool_input": {"prompt": "x"}}
+            got = [run(pt, "main") for _ in range(8)]
+            texts = [g["hookSpecificOutput"]["additionalContext"] for g in got if g]
+            check("focus: PostToolUse Agent ticks and anchors", any("[FOCUS] Request:" in t for t in texts), texts)
+            check("focus: PostToolUse other tools never tick",
+                  run(dict(pt, tool_name="Read"), "main") is None)
+            check("focus: subagent payloads never reach focus", run(dict(pt, agent_id="a9"), "main") is None
+                  and run(dict(fp, agent_id="a9", prompt="/delegate-kit:focus no"), "main") is None)
+            os.remove(os.path.join(fproj, ".delegate-kit", "focus.json"))
+            check("focus: no focus.json -> PostToolUse is a plain meter call", run(pt, "main") is None)
+        finally:
+            if fold is None:
+                os.environ.pop("CLAUDE_PROJECT_DIR", None)
+            else:
+                os.environ["CLAUDE_PROJECT_DIR"] = fold
+
     import shutil
     shutil.rmtree(tmp, ignore_errors=True)
     print("meter selftest: %d cases, %d failed" % (total[0], failed[0]))

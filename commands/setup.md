@@ -79,14 +79,32 @@ releases, so this is the user's call. If `~/.claude/agents/.delegate-kit-stamp.j
 `director_model` and list that one first as the current choice; otherwise list `fable` first.
 This pin is also what director mode (`/delegate-kit:director on`) runs the whole session on.
 
+The same call carries a third, single-select question: **do you run open-weight or non-Claude models in
+Claude Code?** (for example through a proxy or `ANTHROPIC_BASE_URL`). It sets `focus.auto`, the switch for
+`delegate-kit:focus`, a hook-enforced task tracker that keeps weak models on the user's request:
+
+- `open` (recommended if yes): tracking starts by itself, but only when the session's model is not a Claude
+  model (or the model is unknown and `ANTHROPIC_BASE_URL` points at a non-Anthropic host);
+- `off` (recommended if no): nothing happens until the user types `/delegate-kit:focus <task>`;
+- `always`: every session starts a tracker on its first prompt, whatever the model.
+
+If `~/.claude/delegate-kit/config.json` exists, read its `focus.auto` and list that one first as the current
+choice; otherwise list `off` first. Whatever they pick, `/delegate-kit:focus` stays available by hand.
+
+**Only if Kimchi is here** (`command -v kimchi` succeeds), add a fourth, single-select question to the same call:
+**where to install** — `Claude Code` (first), `Claude Code and Kimchi`, or `Kimchi only`. Never install for
+Kimchi without this answer: it writes into the user's Kimchi folder. With `Kimchi only`, skip step 4 and ignore
+the director-model and focus answers; they don't apply there.
+
 ## 4. Compose
 
 ```
-<py> "${CLAUDE_PLUGIN_ROOT}/bin/compose.py" --enable <comma,separated,names> --director-model <fable|opus>
+<py> "${CLAUDE_PLUGIN_ROOT}/bin/compose.py" --enable <comma,separated,names> --director-model <fable|opus> --focus-auto <off|open|always>
 ```
 
 Pass `--enable ""` for none. `--director-model` is sticky: left off, the previous compose's
-choice is kept (fable on a first install). Add `--dry-run` first if the user wants to see what changes
+choice is kept (fable on a first install). `--focus-auto` is sticky the same way and touches only the
+`focus.auto` key of `~/.claude/delegate-kit/config.json` (created if absent; every other key is left alone). Add `--dry-run` first if the user wants to see what changes
 before it lands. Existing files in `~/.claude/agents` are backed up to
 `~/.claude/agents/.delegate-kit-backup` before being overwritten.
 
@@ -94,9 +112,27 @@ Composition is **declarative, not incremental**: the output is a function of the
 plus the enabled set, so re-running with a smaller set genuinely removes an integration —
 tools and prose both. That's how you uninstall one.
 
+### Kimchi, if they picked it
+
+```
+<py> "${CLAUDE_PLUGIN_ROOT}/bin/compose.py" --host kimchi --list
+<py> "${CLAUDE_PLUGIN_ROOT}/bin/compose.py" --host kimchi --enable <names> --dry-run
+```
+
+Kimchi has its own MCP servers, so choose the names again: from the fragments the user picked above, leave out any
+with a `detect_mcp` whose `mcp_present` is false in this list. Show the user the dry run's `would move` lines, if
+there are any: those are files of theirs that make way, kept in `delegate-kit/backup/` under the Kimchi folder.
+Then run the second command without `--dry-run`. It prints every path it wrote; it needs no other flags.
+
 ## 5. Report
 
-Tell the user:
+If you installed for Kimchi, tell the user: restart Kimchi; the fleet is the `subagents` skill plus
+`/delegate-kit-run <objective>`, and the main session is the director; `researcher` now replaces Kimchi's built-in
+Researcher; a git guard extension blocks pushes and destructive git in subagents; what was moved to the backup
+folder; and the permission rule compose printed, which lets agents run `dk partition` without being stopped. Don't edit
+Kimchi's `permissions.json` unless the user asks for it. The size meter, focus, session card and `dk bench` are Claude Code only for now.
+
+For Claude Code, tell the user:
 
 - which agents were written, and which integrations each ended up with (the script prints
   this per file — `thinker`, `super-thinker` and `director` take none by design: the first two
@@ -106,6 +142,10 @@ Tell the user:
   `dk` launcher, in `~/.claude/delegate-kit/bin/` (under `$CLAUDE_CONFIG_DIR` if that is set).
   Compose prints the launcher path; repeat it to the user. Agents call it as
   `sh ~/.claude/delegate-kit/bin/dk partition ...`;
+- the focus setting: what `focus.auto` is now (`off`, `open` or `always`), that `/delegate-kit:focus <task>`
+  works either way, and that the other `focus.*` keys (stale limits, stop gate, ...) live in
+  `~/.claude/delegate-kit/config.json`. A Stop hook was added with the plugin; it does nothing unless a
+  tracker is active;
 - that **a new session is required** — agent definitions load at session start, so the
   current session still has the old ones;
 - **how to use the `director`** — it is not spawned like the others, it's the agent you talk to.

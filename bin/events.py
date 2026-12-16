@@ -25,6 +25,9 @@ import os
 import sys
 import tempfile
 
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "hooks"))  # checkout layout
+import kitdir  # noqa: E402  (installed: beside this file)
+
 
 def default_log(here=None):
     """Installed kit (a `dk` launcher beside this script) -> its own state dir; a repo checkout -> the config dir."""
@@ -32,8 +35,7 @@ def default_log(here=None):
     if os.path.isfile(os.path.join(here, "dk")):
         kit = os.path.dirname(here)
     else:
-        cfg = os.environ.get("CLAUDE_CONFIG_DIR", "").strip() or os.path.join(os.path.expanduser("~"), ".claude")
-        kit = os.path.join(cfg, "delegate-kit")
+        kit = kitdir.kit_dir()
     return os.path.join(kit, "state", "events.jsonl")
 
 

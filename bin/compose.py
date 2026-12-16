@@ -7,6 +7,9 @@ declares the tools it grants and the prose that teaches an agent to use them. Th
 script unions the tool lists and splices the prose at the `<!-- delegate-kit:integrations -->`
 marker, then writes finished agent definitions to the output directory.
 
+`--host` picks the harness the agents are for (see HostProfile). Templates, fragments and skills are
+written for Claude Code; another host's profile translates them while composing.
+
 Stdlib only. Run `--list` to see what's discoverable, `--enable` to compose.
 """
 
@@ -17,10 +20,15 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
+
+sys.path.append(str(Path(__file__).resolve().parent.parent / "hooks"))
+import kitdir  # noqa: E402
 
 MARKER = "<!-- delegate-kit:integrations -->"
 # Agents whose whole value is their lack of tools; no fragment may widen them.
@@ -33,8 +41,10 @@ DIRECTOR_MODELS = ("fable", "opus")
 # Copied when present in the plugin's bin/, so a missing one never blocks a compose.
 SCRIPTS = ("partition", "bench", "squash", "events")
 # Hook scripts (plugin hooks/), installed beside them so frontmatter hooks and plugin hooks (via
-# `dk hook <card|meter>`) can point at a stable path. Not `dk` commands.
-HOOK_SCRIPTS = ("meter", "card")
+# `dk hook <card|meter|focus>`) can point at a stable path. Not `dk` commands.
+HOOK_SCRIPTS = ("card", "meter", "focus")
+# Values of `--focus-auto` (config.json focus.auto): when focus tracking starts by itself.
+FOCUS_AUTO = ("off", "open", "always")
 # Plain data files of the hooks, installed beside the hook scripts (card.py reads card.md from there).
 HOOK_FILES = ("card.md",)
 GENERATED_NOTE = (
@@ -44,6 +54,318 @@ GENERATED_NOTE = (
 
 FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n", re.S)
 AGENT_SECTION_RE = re.compile(r"^## agent:([A-Za-z0-9_-]+)\s*$", re.M)
+
+# The kit dir as templates, fragments and skills spell it.
+KIT_TEXT = "~/.claude/delegate-kit"
+# Where a host's skill wants the agent table.
+ROSTER_MARKER = "<!-- delegate-kit:roster -->"
+
+
+# ----------------------------------------------------------------------------- hosts
+
+
+@dataclass(frozen=True)
+class HostProfile:
+    """What differs between the harnesses we install into. Claude Code is the native format, so its
+    profile translates nothing and its output must stay byte-identical."""
+
+    name: str  # also the key into kitdir.HOSTS, which holds the directories
+    title: str
+    setup: str  # what to rerun to change the install
+    scripts: tuple  # `dk` commands
+    hook_scripts: tuple = ()
+    hook_files: tuple = ()
+    lib_scripts: tuple = ("kitdir",)  # modules the scripts import or the host runs (plugin hooks/)
+    # (source in the plugin, destination under the config dir): files installed besides the agents.
+    assets: tuple = ()
+    # source -> ((regex, replacement), ...) applied before render_text. Each must match exactly once, so a
+    # reworded source fails the compose instead of quietly installing text that is wrong for this host.
+    asset_edits: dict = field(default_factory=dict)
+    skip_agents: frozenset = frozenset()
+    # Claude tool name -> this host's name, None = no equivalent and none needed. Empty = native names.
+    tools: dict = field(default_factory=dict)
+    # Tools this host hands every agent unasked; blocked in each agent that was not granted them.
+    unasked_tools: tuple = ()
+    # agent -> (model, thinking, max_turns); replaces the template's model, effort and maxTurns.
+    agents: dict = field(default_factory=dict)
+    # (text as written for Claude, text for this host), applied to composed agents and skill text.
+    text: tuple = ()
+    notes: dict = field(default_factory=dict)  # agent -> text appended to its prompt
+    allow_rule: str = ""  # permission rule agents need to run `dk`; printed for the user, never written
+    mcp_note: str = ""  # goes before a fragment's prose when it grants MCP tools; {server} is filled in
+
+
+CLAUDE = HostProfile(
+    name="claude",
+    title="Claude Code",
+    setup="/delegate-kit:setup",
+    scripts=SCRIPTS,
+    hook_scripts=HOOK_SCRIPTS,
+    hook_files=HOOK_FILES,
+)
+
+# Facts checked with research/kimchi_probe.py on Kimchi 1.43.3 and 1.63.0; see research/kimchi-support-plan.md.
+KIMCHI = HostProfile(
+    name="kimchi",
+    title="Kimchi",
+    setup="compose.py --host kimchi",
+    lib_scripts=("kitdir", "git_scan"),
+    # No `bench` (it reads Claude transcripts) and no hook scripts (they read Claude hook payloads) yet.
+    scripts=("partition", "squash", "events"),
+    # Subagents never get the Agent tool, so the main session has to be the director.
+    skip_agents=frozenset({"director"}),
+    tools={
+        "Read": "read", "Write": "write", "Edit": "edit", "Bash": "bash", "Grep": "grep", "Glob": "find",
+        "WebSearch": "web_search", "WebFetch": "web_fetch",
+        "Skill": None,  # only there because Claude refuses to spawn an agent with no tools
+    },
+    unasked_tools=("web_fetch", "web_search", "mcp"),
+    # Every agent needs max_turns: Kimchi stops an agent without one after 30 turns.
+    agents={
+        "super-thinker": ("kimchi-dev/kimi-k3.1-pro", "max", 10),
+        "thinker": ("kimchi-dev/glm-5.3", "high", 10),
+        "researcher": ("kimchi-dev/glm-5.3", "high", 100),
+        "executer": ("kimchi-dev/glm-5.3", "high", 150),
+        "partitioner": ("kimchi-dev/glm-5.3-flash", "high", 80),
+        "bug-hunter": ("kimchi-dev/deepseek-v4.1-flash-1214", "high", 60),
+        "simple-tasks": ("kimchi-dev/deepseek-v4.1-flash-1214", "low", 100),
+    },
+    text=(
+        ("~/.claude/projects/<slug>/<session>/subagents/agent-<id>.jsonl",
+         "~/.config/kimchi/harness/sessions/<project>/<time>_<id>.jsonl"),
+        (" Your one tool, `Skill`, is granted only because the harness refuses to spawn an agent with none; "
+         "you should not need it.", " You have no tools."),
+        ("/delegate-kit:setup", "compose.py --host kimchi"),
+    ),
+    assets=(
+        ("hosts/kimchi/guard.js", "extensions/delegate-kit-guard.js"),
+        ("hosts/kimchi/run.md", "prompts/delegate-kit-run.md"),
+        ("hosts/kimchi/SKILL.md", "skills/subagents/SKILL.md"),
+        ("skills/subagents/partition.md", "skills/subagents/partition.md"),
+    ),
+    asset_edits={
+        "skills/subagents/partition.md": (
+            (r"The executer's runtime budget \([^\n]*?\) is only a backstop\.",
+             "Nothing measures an agent's context on Kimchi, so this is the only control."),
+            (r"The gate applies to the main agent and the director alike: before", "Before"),
+            (r" The director has no tools, so it always spawns the partitioner\.", ""),
+            (r"; that links a transcript to its piece, and `dk bench --plan` reads it\.", "."),
+            (r" `dk bench <session-or-agent-jsonl>` shows[^\n]*?estimated vs actual per piece\.", ""),
+            (r"`director-state\.md` or your scratch notes", "the run's `state.md` or your scratch notes"),
+            (r"9\. \*\*Calibrate\.\*\*[^\n]*\n\n10\. \*\*Measure\.\*\*[^\n]*\n\n", ""),
+            (r"stopped at `maxTurns` returns no report", "hit its turn limit may return no report"),
+            (r"- \*\*Who can wait\.\*\*[^\n]*\n", ""),
+            (r"A plugin hook blocks", "An extension blocks"),
+            (r"the main session pushes, as a background Bash call[^\n]*?report the review verdict\.",
+             "the main session pushes, once the user has asked for it."),
+            (r"covers the PowerShell tool", "covers the `powershell` tool"),
+            (r"\n## Measurements behind the numbers\n.*\Z", ""),
+        ),
+    },
+    notes={
+        "partitioner": "- `dk partition auto` writes `partition.json` only. For step 6, run `cp <dir>/partition.json "
+                       "<dir>/schedule.json`, edit the copy if your decisions need it, then run the check.\n"
+                       "- If a permission check blocks `dk`, stop and report the exact command and the message. Never write "
+                       "`partition.json` or `schedule.json` by hand instead, and don't read the script to imitate it: "
+                       "the caller can get the command approved.",
+        "executer": "- A `bash` call is stopped after 120 seconds unless you pass `timeout` (in seconds). Pass one for "
+                    "builds and test suites; if a call timed out, raise it rather than retrying as is.\n"
+                    "- Nothing measures your context here, so the size-budget notes never arrive. Keep the budget "
+                    "yourself: commit finished parts about every 40 tool calls, and after about 60 finish the step, "
+                    "commit, and return a `SIZE-HANDBACK`.",
+        "simple-tasks": "- A `bash` call is stopped after 120 seconds unless you pass `timeout` (in seconds). Pass one "
+                        "for builds and test suites; if a call timed out, raise it rather than retrying as is.\n"
+                        "- `dk bench` and calibration are not available here. If asked for them, say so.",
+    },
+    allow_rule=f"bash(sh {KIT_TEXT}/bin/dk partition *)",
+    mcp_note="On this harness the whole `{server}` MCP server is one tool, `mcp__{server}` (the name may carry a "
+             'prefix). Call it with `{{ tool: "<name>", args: {{ ... }} }}`; the calls below give the name and arguments.',
+)
+
+HOSTS = {h.name: h for h in (CLAUDE, KIMCHI)}
+
+
+def kit_text(host: HostProfile, config: Path) -> str:
+    """The kit dir as this host's agents should spell it in an `sh` command."""
+    if config == default_config_dir(host):
+        return posix("~" / config.relative_to(Path.home()) / "delegate-kit")
+    return shlex.quote(posix(config / "delegate-kit"))
+
+
+def render_text(text: str, host: HostProfile, config: Path) -> str:
+    """Claude-flavoured prose (agent bodies, descriptions, skills) -> the same prose for `host`."""
+    if host is CLAUDE:
+        # Its skills are served straight from the plugin, so the literal path is what everything uses.
+        return text
+    for old, new in host.text:
+        text = text.replace(old, new)
+    text = text.replace(KIT_TEXT, kit_text(host, config))
+    for claude_name, name in host.tools.items():
+        if not name:
+            continue
+        # `Read`, "the Bash tool"; the rest are ordinary English words unless marked as a tool.
+        marked = rf"`{claude_name}`|\b{claude_name}(?= tool\b)"
+        if claude_name in ("Glob", "WebSearch", "WebFetch"):
+            marked = rf"\b{claude_name}\b"
+        text = re.sub(marked, lambda m, c=claude_name, n=name: m.group(0).replace(c, n), text)
+    return text
+
+
+def granted_servers(tools: list) -> list:
+    """MCP servers named by `mcp__<server>__<tool>` grants."""
+    return list(dict.fromkeys(t.split("__")[1] for t in tools if t.startswith("mcp__")))
+
+
+def host_frontmatter(fm: dict, tools: list, agent: str, host: HostProfile) -> list:
+    """Frontmatter lines for a host with its own format. `tools` are the Claude names the agent was granted."""
+    if agent not in host.agents:
+        raise ValueError(f"{agent} has no {host.title} model in HostProfile.agents")
+    model, thinking, max_turns = host.agents[agent]
+    granted, unknown = [], []
+    for tool in tools:
+        if tool.startswith("mcp__"):
+            continue  # granted per server, below
+        if tool in host.tools:
+            name = host.tools[tool]
+        else:
+            unknown.append(tool)
+            continue
+        if name and name not in granted:
+            granted.append(name)
+    if unknown:
+        print(f"note: {agent}: no {host.title} equivalent for {', '.join(unknown)}; not granted", file=sys.stderr)
+    lines = [f"description: {fm.get('description', agent)}"]
+    if granted:
+        # `extensions` is an allowlist of tool-name parts for everything that is not built in. Without it an
+        # agent gets every configured MCP server, one `mcp__<server>` tool each, which disallowed_tools can't
+        # name in advance. An entry must be there even when it matches nothing. It does not keep extensions
+        # from loading, so a git-guard extension still sees the agent's calls.
+        allowed = [t for t in granted if t in host.unasked_tools]
+        for server in granted_servers(tools):
+            allowed += [f"mcp__{server}", server]  # the first starts the MCP adapter, the second matches prefixed names
+        # The unasked tools arrive without being listed, so they are only ever blocked, never listed.
+        lines.append("tools: " + ", ".join(t for t in granted if t not in host.unasked_tools))
+        blocked = [t for t in host.unasked_tools if t not in granted]
+        if blocked:
+            lines.append("disallowed_tools: " + ", ".join(blocked))
+        lines.append("extensions: " + ", ".join(allowed or ["delegate-kit"]))
+    else:
+        # extensions: false also keeps out a git-guard extension; fine only because there is nothing to guard.
+        lines += ["tools: none", "extensions: false"]
+    # As on Claude, where no agent has the Skill tool: otherwise every installed skill is listed in its prompt.
+    lines.append("skills: false")
+    # Kimchi reads `models` but runs the parent's model unless the caller passes `model`.
+    return lines + [f'models: ["{model}"]', f"thinking: {thinking}", f"max_turns: {max_turns}"]
+
+
+def roster_table(host: HostProfile, templates: Path) -> str:
+    """The skill's agent table, from the same data the agents are composed from."""
+    rows = ["| Agent | `model` to pass | Thinking | Tools |", "|---|---|---|---|"]
+    for agent, (model, thinking, _) in host.agents.items():
+        fm, _ = split_frontmatter((templates / f"{agent}.md").read_text(encoding="utf-8"))
+        tools = [host.tools[t] for t in split_list(fm.get("tools")) if host.tools.get(t)]
+        rows.append(f"| {agent} | `{model}` | {thinking} | {', '.join(tools) or 'none'} |")
+    return "\n".join(rows)
+
+
+def render_asset(here: Path, source: str, host: HostProfile, config: Path) -> str:
+    text = (here / source).read_text(encoding="utf-8")
+    for pattern, new in host.asset_edits.get(source, ()):
+        text, n = re.subn(pattern, lambda m, new=new: new, text, flags=re.S if pattern.endswith(r"\Z") else 0)
+        if n != 1:
+            raise ValueError(f"{source}: the {host.title} edit {pattern!r} matched {n} times, expected 1; "
+                             "update HostProfile.asset_edits")
+    if source.endswith(".js"):
+        scan = posix(config / "delegate-kit" / "bin" / "git_scan.py")
+        return text.replace("__PYTHON__", json.dumps(sys.executable or "python3")).replace("__SCAN__", json.dumps(scan))
+    if ROSTER_MARKER in text:
+        text = text.replace(ROSTER_MARKER, roster_table(host, here / "templates" / "agents"))
+    return render_text(text, host, config)
+
+
+class Installer:
+    """Writes files under a config dir and remembers them in <kit>/installed.json, so that it can tell its
+    own files from the user's. A file or skill folder it did not write, or that was edited since, is moved
+    to <kit>/backup/ first; backups are numbered and never overwritten."""
+
+    def __init__(self, config: Path, dry_run: bool = False, keep: bool = True):
+        self.config, self.dry_run, self.keep = config, dry_run, keep
+        self.manifest = config / "delegate-kit" / "installed.json"
+        self.backups: list = []
+        self.announced: set = set()  # dry run: what was already reported as moving
+        try:
+            files = json.loads(self.manifest.read_text(encoding="utf-8"))["files"]
+            self.files = dict(files)
+        except (OSError, ValueError, KeyError, TypeError):
+            self.files = {}
+
+    def _set_aside(self, rel: str) -> None:
+        target = self.config / rel
+        if not self.keep and not target.is_dir():
+            target.unlink()
+            return
+        n = 1
+        while os.path.lexists(self.config / "delegate-kit" / "backup" / f"{rel}.{n}"):
+            n += 1
+        dest = self.config / "delegate-kit" / "backup" / f"{rel}.{n}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(target, dest)  # moves a symlink itself, not what it points to
+        self.backups.append(dest)
+        print(f"moved {target} to {dest}")
+
+    def foreign(self, rel: str, text: str | None = None) -> bool:
+        """True when something we did not write is at `rel`."""
+        target = self.config / rel
+        if not os.path.lexists(target):
+            return False
+        if target.is_symlink():
+            return True
+        if target.is_dir():
+            return not any(name.startswith(rel + "/") for name in self.files)
+        have = sha(target.read_text(encoding="utf-8", errors="replace"))
+        return have != self.files.get(rel) and (text is None or have != sha(text))
+
+    def write(self, rel: str, text: str, note: str = "") -> Path:
+        target = self.config / rel
+        parts = rel.split("/")
+        # A skill is its whole folder: another skill's leftover files must not stay next to ours.
+        unit = "/".join(parts[:2]) if parts[0] == "skills" else rel
+        for item in dict.fromkeys((unit, rel)):
+            if self.foreign(item, text if item == rel else None):
+                if self.dry_run:
+                    if item not in self.announced:
+                        print(f"would move {self.config / item} to {self.config / 'delegate-kit' / 'backup'}")
+                    self.announced.add(item)
+                    break
+                self._set_aside(item)
+        if self.dry_run:
+            print(f"would write {target}{note}")
+            return target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        write_lf(target, text)
+        self.files[rel] = sha(text)
+        self.manifest.parent.mkdir(parents=True, exist_ok=True)
+        write_lf(self.manifest, json.dumps({"files": dict(sorted(self.files.items()))}, indent=2) + "\n")
+        print(f"wrote {target}{note}")
+        return target
+
+
+def mcp_servers(config: Path) -> list:
+    """Names of the MCP servers Kimchi has configured and not disabled (user scope)."""
+    merged: dict = {}
+    for path in (Path.home() / ".config" / "mcp" / "mcp.json", config / "mcp.json"):
+        try:
+            servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
+            for name, entry in servers.items():
+                merged.setdefault(name, {}).update(entry)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return sorted(n for n, entry in merged.items() if entry.get("disabled") is not True)
+
+
+def mcp_present(wanted: str, servers: list) -> bool:
+    """Kimchi Studio prefixes its connectors: `__kimchi-studio-connector__serena` is `serena`."""
+    return bool(wanted) and any(s == wanted or s.endswith("__" + wanted) for s in servers)
 
 
 # --------------------------------------------------------------------------- parsing
@@ -133,9 +455,12 @@ def compose(
     fragments: list[dict],
     hooks: dict | None = None,
     models: dict | None = None,
+    host: HostProfile = CLAUDE,
+    config: Path | None = None,
 ) -> str:
     """`hooks` maps agent name -> the one-line `hooks:` frontmatter value to append (see meter_hooks).
-    `models` maps agent name -> a `model:` value replacing the template's pin."""
+    `models` maps agent name -> a `model:` value replacing the template's pin.
+    `config` is the host's config dir, for the paths in the text (default: the host's own)."""
     fm, body = split_frontmatter(template_text)
     applicable = [f for f in fragments if not f["agents"] or agent in f["agents"]]
 
@@ -158,6 +483,9 @@ def compose(
 
         text = (frag["sections"].get(agent) or frag["shared"]).strip()
         if text:
+            if host.mcp_note and granted_servers(granted):
+                note = host.mcp_note.format(server="`, `".join(granted_servers(granted)))
+                text = f"{note}\n\n{text}"
             blocks.append(text)
             prose_from.append(frag["name"])
         if added:
@@ -242,21 +570,34 @@ def compose(
             "out. Give the template an explicit `tools:` line to restrict it.",
             file=sys.stderr,
         )
+    if host is not CLAUDE:
+        lines = ["---"] + host_frontmatter(fm, tools, agent, host)
     lines.append("---")
     lines.append("")
     lines.append(GENERATED_NOTE)
-    return "\n".join(lines) + "\n" + body.rstrip() + "\n"
+    text = "\n".join(lines) + "\n" + body.rstrip() + "\n"
+    if agent in host.notes:
+        text += f"\n## On {host.title}\n\n{host.notes[agent]}\n"
+    return render_text(text, host, config or config_dir(host))
 
 
 def sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
-def config_dir() -> Path:
-    """Where Claude Code keeps agents/ and friends: CLAUDE_CONFIG_DIR, else ~/.claude."""
-    env = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
-    path = Path(env).expanduser() if env else Path.home() / ".claude"
-    return Path(os.path.abspath(path))  # hook paths must be absolute: agents run in any project dir
+def config_dir(host: HostProfile = CLAUDE) -> Path:
+    """Where the host keeps agents/ and friends (see kitdir)."""
+    return Path(os.path.abspath(kitdir.config_dir(host.name)))  # hook paths must be absolute: agents run in any project dir
+
+
+def default_config_dir(host: HostProfile) -> Path:
+    return Path(kitdir.default_config_dir(host.name))
+
+
+def write_lf(path: Path, text: str) -> None:
+    """Write UTF-8 with LF endings everywhere (`Path.write_text(newline=)` needs Python 3.10; we support 3.8)."""
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
 
 
 def posix(path) -> str:
@@ -300,22 +641,21 @@ def meter_hooks(python: str, config: Path) -> dict:
     return {"executer": executer}
 
 
-def launcher_text(python: str, scripts: list[str]) -> str:
+def launcher_text(python: str, host: HostProfile = CLAUDE) -> str:
     """The POSIX `dk` launcher, with the interpreter that ran compose baked in.
 
     Templates carry the literal `~/.claude/delegate-kit/bin/dk` so they stay
     byte-identical across machines; everything machine-specific lives here.
     """
     quoted = "'" + posix(python).replace("'", "'\\''") + "'"
-    cases = "|".join(scripts)
-    return f"""#!/bin/sh
-# Generated by delegate-kit compose. Do not edit by hand: rerun /delegate-kit:setup.
-# usage: dk <{cases}> [args]
-#        dk hook <card|meter> [args]   (plugin hooks; always exits 0, runs `python -S`)
-PY={quoted}
-if [ "$1" = hook ]; then
+    cases = "|".join(host.scripts)
+    hooks = "|".join(host.hook_scripts)
+    usage_hook = hook_branch = kit_env = ""
+    if hooks:
+        usage_hook = f"#        dk hook <{hooks}> [args]   (plugin hooks; always exits 0, runs `python -S`)\n"
+        hook_branch = f"""if [ "$1" = hook ]; then
   [ -x "$PY" ] || exit 0
-  case "$2" in card|meter) ;; *) exit 0 ;; esac
+  case "$2" in {hooks}) ;; *) exit 0 ;; esac
   case "$0" in */*) d=${{0%/*}} ;; *) d=. ;; esac
   [ -f "$d/$2.py" ] || exit 0
   script="$d/$2.py"
@@ -327,7 +667,16 @@ if [ "$1" = hook ]; then
   "$PY" -S "$script" "$@" || :
   exit 0
 fi
-if [ ! -x "$PY" ]; then
+"""
+    if host is not CLAUDE:
+        kit_env = """# this install's own files, whatever CLAUDE_CONFIG_DIR says (see kitdir.py)
+DELEGATE_KIT_DIR=$(cd "$(dirname "$0")/.." && pwd) && export DELEGATE_KIT_DIR
+"""
+    return f"""#!/bin/sh
+# Generated by delegate-kit compose. Do not edit by hand: rerun {host.setup}.
+# usage: dk <{cases}> [args]
+{usage_hook}PY={quoted}
+{hook_branch}if [ ! -x "$PY" ]; then
   PY=$(command -v python3 || command -v python) || {{
     echo "dk: no python interpreter found" >&2
     exit 127
@@ -342,18 +691,18 @@ cmd=$1
 shift
 script="$(dirname "$0")/$cmd.py"
 if [ ! -f "$script" ]; then
-  echo "dk: $cmd.py is not installed; rerun /delegate-kit:setup" >&2
+  echo "dk: $cmd.py is not installed; rerun {host.setup}" >&2
   exit 2
 fi
-exec "$PY" "$script" "$@"
+{kit_env}exec "$PY" "$script" "$@"
 """
 
 
 def write_config_defaults(here: Path, config: Path) -> None:
-    """Write <config>/delegate-kit/config.json (card + meter thresholds) only if it is absent.
+    """Write <config>/delegate-kit/config.json (card + meter thresholds + focus) only if it is absent.
 
-    The defaults live in hooks/meter.py (DEFAULTS) so there is one copy. An existing file is the
-    user's and is never touched.
+    The defaults live in hooks/meter.py (DEFAULTS) and hooks/focus.py (FOCUS_DEFAULTS) so there is one
+    copy of each. An existing file is the user's and is never touched.
     """
     target = config / "delegate-kit" / "config.json"
     if target.exists() or target.is_symlink():
@@ -366,8 +715,41 @@ def write_config_defaults(here: Path, config: Path) -> None:
     spec = importlib.util.spec_from_file_location("delegate_kit_meter", src)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    target.write_text(json.dumps(mod.DEFAULTS, indent=2) + "\n", encoding="utf-8", newline="\n")
+    defaults = dict(mod.DEFAULTS)
+    fsrc = here / "hooks" / "focus.py"
+    if fsrc.is_file():
+        fspec = importlib.util.spec_from_file_location("delegate_kit_focus", fsrc)
+        fmod = importlib.util.module_from_spec(fspec)
+        fspec.loader.exec_module(fmod)
+        defaults["focus"] = dict(fmod.FOCUS_DEFAULTS)
+    write_lf(target, json.dumps(defaults, indent=2) + "\n")
     print(f"wrote {target}")
+
+
+def set_focus_auto(config: Path, value: str) -> None:
+    """Merge ONLY `focus.auto` into <config>/delegate-kit/config.json (created if absent); every other key
+    is the user's and stays as it is. A config that does not parse is left alone."""
+    target = config / "delegate-kit" / "config.json"
+    if target.is_symlink():
+        print(f"warning: {target} is a symlink; focus.auto not written", file=sys.stderr)
+        return
+    doc: dict = {}
+    if target.exists():
+        try:
+            doc = json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                raise ValueError("not an object")
+        except (OSError, ValueError):
+            print(f"warning: {target} is not valid JSON; focus.auto not written", file=sys.stderr)
+            return
+    focus = doc.get("focus")
+    if not isinstance(focus, dict):
+        focus = {}
+    focus["auto"] = value
+    doc["focus"] = focus
+    target.parent.mkdir(parents=True, exist_ok=True)
+    write_lf(target, json.dumps(doc, indent=2) + "\n")
+    print(f"focus.auto = {value} ({target})")
 
 
 def symlinked_install_dir(config: Path) -> Path | None:
@@ -378,12 +760,12 @@ def symlinked_install_dir(config: Path) -> Path | None:
     return None
 
 
-def install_scripts(here: Path, config: Path, dry_run: bool) -> Path | None:
+def install_scripts(here: Path, config: Path, dry_run: bool, host: HostProfile = CLAUDE) -> Path | None:
     """Copy the plugin's scripts and write the launcher. Returns the launcher path."""
     src_dir = here / "bin"
-    present = [n for n in SCRIPTS if (src_dir / f"{n}.py").is_file()]
-    hooks_present = [n for n in HOOK_SCRIPTS if (here / "hooks" / f"{n}.py").is_file()]
-    files_present = [n for n in HOOK_FILES if (here / "hooks" / n).is_file()]
+    present = [n for n in host.scripts if (src_dir / f"{n}.py").is_file()]
+    hooks_present = [n for n in host.lib_scripts + host.hook_scripts if (here / "hooks" / f"{n}.py").is_file()]
+    files_present = [n for n in host.hook_files if (here / "hooks" / n).is_file()]
     if not present:
         print("note: no partition/bench/squash scripts in bin/; nothing to install", file=sys.stderr)
         return None
@@ -409,10 +791,9 @@ def install_scripts(here: Path, config: Path, dry_run: bool) -> Path | None:
     for name in files_present:
         shutil.copyfile(here / "hooks" / name, dest / name)
         print(f"wrote {dest / name}")
-    write_config_defaults(here, config)
-    launcher.write_text(
-        launcher_text(sys.executable or "python3", list(SCRIPTS)), encoding="utf-8", newline="\n"
-    )
+    if host.hook_scripts:  # config.json only holds settings for the hooks
+        write_config_defaults(here, config)
+    write_lf(launcher, launcher_text(sys.executable or "python3", host))
     launcher.chmod(launcher.stat().st_mode | stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
     print(f"wrote {launcher}")
     return launcher
@@ -423,20 +804,29 @@ def install_scripts(here: Path, config: Path, dry_run: bool) -> Path | None:
 
 def main() -> int:
     here = Path(__file__).resolve().parent.parent
-    # Pre-parse --home so the defaults below can derive from it.
+    # Pre-parse --host and --home so the defaults below can derive from them.
     pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--host", choices=sorted(HOSTS), default=CLAUDE.name)
     pre.add_argument("--home", type=Path, default=None)
-    home_arg, _ = pre.parse_known_args()
-    config = Path(os.path.abspath(home_arg.home.expanduser())) if home_arg.home else config_dir()
+    pre_args, _ = pre.parse_known_args()
+    host = HOSTS[pre_args.host]
+    config = Path(os.path.abspath(pre_args.home.expanduser())) if pre_args.home else config_dir(host)
     default_out = config / "agents"
     user_integrations = config / "delegate-kit" / "integrations"
 
     ap = argparse.ArgumentParser(prog="delegate-kit compose")
     ap.add_argument(
+        "--host",
+        choices=sorted(HOSTS),
+        default=CLAUDE.name,
+        help="harness to compose for (default: claude). kimchi installs under KIMCHI_CODING_AGENT_DIR / "
+        "~/.config/kimchi/harness",
+    )
+    ap.add_argument(
         "--home",
         type=Path,
         default=None,
-        help="config dir to target instead of CLAUDE_CONFIG_DIR / ~/.claude: agents go to "
+        help="config dir to target instead of the host's own (CLAUDE_CONFIG_DIR / ~/.claude): agents go to "
         "<home>/agents, scripts and the dk launcher to <home>/delegate-kit/bin. For testing.",
     )
     ap.add_argument("--templates", type=Path, default=here / "templates" / "agents")
@@ -456,15 +846,28 @@ def main() -> int:
         default=None,
         help="model the director is pinned to (default: the previous compose's choice, else fable)",
     )
+    ap.add_argument(
+        "--focus-auto",
+        choices=FOCUS_AUTO,
+        default=None,
+        help="when focus tracking starts by itself: off | open (non-Claude models only) | always. Merges only "
+        "focus.auto into config.json; no flag keeps the current value",
+    )
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--no-backup", action="store_true")
     args = ap.parse_args()
 
+    if host is not CLAUDE and (args.director_model or args.focus_auto):
+        ap.error(f"--director-model and --focus-auto do not apply to --host {host.name}")
+
     fragments = discover(args.integrations)
 
     if args.list:
+        # Claude sees its own MCP tools during setup; elsewhere compose has to look them up.
+        servers = None if host is CLAUDE else mcp_servers(config)
         print(json.dumps(
             {
+                **({} if servers is None else {"host": host.name, "mcp_servers": servers}),
                 "integration_dirs": [str(d) for d in args.integrations],
                 "user_integration_dir": str(user_integrations),
                 "out": str(args.out),
@@ -473,9 +876,17 @@ def main() -> int:
                         k: frag[k]
                         for k in ("name", "title", "url", "detect_mcp", "detect_bin", "agents", "source")
                     }
+                    if servers is None
+                    else {
+                        **{
+                            k: frag[k]
+                            for k in ("name", "title", "url", "detect_mcp", "detect_bin", "agents", "source")
+                        },
+                        "mcp_present": mcp_present(frag["detect_mcp"], servers),
+                    }
                     for frag in fragments.values()
                 ],
-                "agents": sorted(p.stem for p in args.templates.glob("*.md")),
+                "agents": sorted(p.stem for p in args.templates.glob("*.md") if p.stem not in host.skip_agents),
             },
             indent=2,
         ))
@@ -504,7 +915,7 @@ def main() -> int:
         director_model = "fable"
     models = {"director": director_model}
 
-    templates = sorted(args.templates.glob("*.md"))
+    templates = sorted(p for p in args.templates.glob("*.md") if p.stem not in host.skip_agents)
     if not templates:
         print(f"error: no templates in {args.templates}", file=sys.stderr)
         return 2
@@ -516,7 +927,8 @@ def main() -> int:
             print(f"error: refusing to install scripts: {refused} is a symlink; nothing written.", file=sys.stderr)
             return 1
 
-    args.out.mkdir(parents=True, exist_ok=True)
+    if host is CLAUDE or not args.dry_run:
+        args.out.mkdir(parents=True, exist_ok=True)
     backup = args.out / ".delegate-kit-backup"
     written, stamp_files = [], {}
 
@@ -528,13 +940,13 @@ def main() -> int:
     # The size-meter hooks are only wired when meter.py is being installed beside the agents, so a
     # scratch --out compose never points an agent at a script that is not there.
     hooks = None
-    if (args.home or args.out == default_out) and (here / "hooks" / "meter.py").is_file():
+    if host.hook_scripts and (args.home or args.out == default_out) and (here / "hooks" / "meter.py").is_file():
         hooks = meter_hooks(sys.executable or "python3", config)
     composed = []
     for template in templates:
         agent = template.stem
         try:
-            text = compose(template.read_text(encoding="utf-8"), agent, enabled, hooks, models)
+            text = compose(template.read_text(encoding="utf-8"), agent, enabled, hooks, models, host, config)
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             print("error: nothing written; no agent definition was changed.", file=sys.stderr)
@@ -543,8 +955,24 @@ def main() -> int:
         stamp_files[template.name] = {"sha": sha(text), "integrations": applied}
         composed.append((template, text, applied))
 
+    # A host with assets is installed through Installer, which never overwrites what it did not write.
+    installer = None
+    assets = []
+    if host.assets and (args.home or args.out == default_out):
+        installer = Installer(config, args.dry_run, keep=not args.no_backup)
+        try:
+            assets = [(dest, render_asset(here, source, host, config)) for source, dest in host.assets]
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}\nerror: nothing written.", file=sys.stderr)
+            return 1
+
     for template, text, applied in composed:
         target = args.out / template.name
+        if installer and args.out == default_out:
+            path = installer.write(f"agents/{template.name}", text, f"  [{', '.join(applied) or 'no integrations'}]")
+            if not args.dry_run:
+                written.append(path)
+            continue
         if args.dry_run:
             print(f"would write {target}  [{', '.join(applied) or 'no integrations'}]")
             continue
@@ -552,49 +980,63 @@ def main() -> int:
         if target.exists() and not args.no_backup and target.read_text(encoding="utf-8") != text:
             backup.mkdir(parents=True, exist_ok=True)
             shutil.copy2(target, backup / template.name)
-        target.write_text(text, encoding="utf-8", newline="\n")
+        write_lf(target, text)
         written.append(target)
         print(f"wrote {target}  [{', '.join(applied) or 'no integrations'}]")
 
     launcher = None
     if args.home or args.out == default_out:
-        launcher = install_scripts(here, config, args.dry_run)
+        launcher = install_scripts(here, config, args.dry_run, host)
+        for dest, text in assets:  # after the scripts: the guard extension runs one of them
+            installer.write(dest, text)
+        if args.focus_auto and not args.dry_run:
+            set_focus_auto(config, args.focus_auto)
     else:
         # An explicit --out with no --home is a scratch compose (check.py does this).
         # Don't reach into the real config dir from it.
         print("note: --out given without --home; scripts and the dk launcher were not installed", file=sys.stderr)
 
     if args.dry_run:
-        print(f"director model: {director_model}")
+        if host is CLAUDE:
+            print(f"director model: {director_model}")
+        if args.focus_auto:
+            print(f"would set focus.auto = {args.focus_auto}")
         return 0
 
     (args.out / STAMP_NAME).write_text(
         json.dumps(
             {
                 "generated_by": "delegate-kit",
+                **({} if host is CLAUDE else {"host": host.name}),
                 "plugin_root": str(here),
                 "enabled": requested,
-                "director_model": director_model,
+                **({"director_model": director_model} if host is CLAUDE else {}),
                 "files": stamp_files,
             },
             indent=2,
         ),
         encoding="utf-8",
     )
-    if backup.exists():
+    if installer and installer.backups:
+        print(f"\n{len(installer.backups)} file(s) or folder(s) that were already there moved to {config / 'delegate-kit' / 'backup'}")
+    elif backup.exists() and not installer:
         print(f"\nprevious versions backed up to {backup}")
     print(f"\n{len(written)} agent definition(s) written to {args.out}")
     print(f"enabled integrations: {', '.join(requested) or '(none)'}")
-    print(f"director model: {director_model}")
+    if host is CLAUDE:
+        print(f"director model: {director_model}")
     if launcher:
         print(f"launcher: {posix(launcher)}")
-        if not args.home and config != Path.home() / ".claude":
+        if host is CLAUDE and not args.home and config != Path.home() / ".claude":
             print(
                 f"warning: agents call ~/.claude/delegate-kit/bin/dk, but this install is under {config}; "
                 "link or copy it there if agents can't find it.",
                 file=sys.stderr,
             )
-    print("Restart Claude Code (or start a new session) for the changes to load.")
+    if host.allow_rule and launcher:
+        print(f"optional: {host.title} may stop agents from running `dk partition`, which wide work needs. To allow it, add "
+              f"this to \"allow\" in {posix(config / 'permissions.json')}:\n  {json.dumps(render_text(host.allow_rule, host, config))}")
+    print(f"Restart {host.title} (or start a new session) for the changes to load.")
     return 0
 
 

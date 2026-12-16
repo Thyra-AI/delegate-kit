@@ -122,3 +122,7 @@ The director is the agent you talk to rather than one you normally spawn: `claud
 ## Reference
 
 Read [partition.md](partition.md) when work fails the skip gate, when you run more than one executer on an objective, when you use worktrees or pipelining, or when a subagent reports a blocked git command. It holds the partition procedure and `dk` commands, the WU schema, pipelining rules, the git guard's blocked list and gaps, and the measurements behind the numbers above.
+
+## Weak or open-weight sessions
+
+If the main session runs a weak or open-weight model and it drifts, forgets after compaction or stops early, use `delegate-kit:focus` (`/delegate-kit:focus <task>`): a tracker file the hooks re-inject on every prompt.

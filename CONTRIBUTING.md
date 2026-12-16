@@ -42,7 +42,7 @@ python bin/check.py
 python hooks/git_guard.py --selftest
 ```
 
-`bin/check.py` composes into temporary directories (never your real `~/.claude`), checks that composition is deterministic and that every agent has a real `tools:` grant, and confirms the partition tooling installs and runs. `--selftest` asserts the git guard's allow and deny cases.
+`bin/check.py` composes into temporary directories (never your real `~/.claude`), checks that composition is deterministic and that every agent has a real `tools:` grant, and confirms the partition tooling installs and runs. It checks the Claude and Kimchi hosts; `--host kimchi --live` also spawns the Kimchi agents in an installed Kimchi, against a fake local model, and tries an install under an empty HOME. `--selftest` asserts the git guard's allow and deny cases.
 
 One manual step, because it needs a real transcript and can't run in CI. Point the bench at the incident subagent log:
 

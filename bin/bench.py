@@ -52,6 +52,9 @@ import re
 import sys
 import tempfile
 
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "hooks"))  # checkout layout
+from kitdir import config_dir  # noqa: E402  (installed: beside this file)
+
 # $/MTok: input, output, cache write, cache read. UNVERIFIED defaults.
 PRICES = collections.OrderedDict([
     ("sonnet", (2.0, 10.0, 2.50, 0.20)),
@@ -236,10 +239,6 @@ def load_meta(jsonl):
         return m if isinstance(m, dict) else {}
     except (OSError, ValueError):
         return {}
-
-
-def config_dir():
-    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
 
 
 def resolve(arg):

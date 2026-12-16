@@ -9,9 +9,9 @@
     {
       "name": "delegate-kit",
       "source": "./",
-      "description": "8 specialist subagents (director, thinker, super-thinker, researcher, executer, partitioner, simple-tasks, bug-hunter) + the /subagents playbook for when to use each. The director is the orchestrator: hand it an objective with /delegate-kit:run and it spawns the rest of the fleet, with no file access of its own. Run /delegate-kit:setup to compose them for your machine — works on built-ins alone, and wires in Serena, graphify, the Python defect taxonomy, or your own integrations when you have them.",
+      "description": "8 specialist subagents (director, thinker, super-thinker, researcher, executer, partitioner, simple-tasks, bug-hunter) + the /subagents playbook for when to use each. The director is the orchestrator: hand it an objective with /delegate-kit:run and it spawns the rest of the fleet, with no file access of its own. Run /delegate-kit:setup to compose them for your machine — works on built-ins alone, and wires in Serena, graphify, the Python defect taxonomy, or your own integrations when you have them. Also ships delegate-kit:focus, a hook-enforced task tracker that keeps weak or open-weight models on the request.",
       "category": "development",
-      "version": "0.10.2",
+      "version": "0.11.0",
       "keywords": [
         "claude-code",
         "subagents",

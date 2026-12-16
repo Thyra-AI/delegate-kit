@@ -29,7 +29,8 @@ Two properties matter enough to guard:
 5. **The executer size budget is wired.** The composed executer has `maxTurns: 150` and a one-line
    `hooks:` mapping with PreToolUse/PostToolUse/Stop commands whose interpreter and meter.py exist.
 
-6. **The self-tests pass.** `bin/partition.py --selftest`, `bin/bench.py --selftest` and `hooks/meter.py --selftest` pass.
+6. **The self-tests pass.** `bin/partition.py --selftest`, `bin/bench.py --selftest`, `bin/squash.py --selftest`, `hooks/meter.py --selftest`,
+   `hooks/card.py --selftest` and `hooks/focus.py --selftest` pass.
 
 7. **The git guard is wired.** `hooks/git_guard.py --selftest` passes, and
    `hooks/hooks.json` parses and points at a `hooks/git_guard.py` that exists.
@@ -45,10 +46,24 @@ Two properties matter enough to guard:
    UserPromptSubmit hook exiting 2 would erase the user's prompt). With CLAUDE_CONFIG_DIR unset, the
    launcher's `hook` branch puts state next to the launcher, not under the user's home.
 
+10. **Focus is wired.** `hooks/hooks.json` has exactly one Stop entry, which runs `dk hook focus stop`
+   through the launcher and is fail-open; the launcher allowlist is `card|meter|focus`; compose
+   installs a byte-equal `focus.py`; the Stop command is a silent no-op on a home without
+   `focus.json`, and (end to end through the launcher) a started tracker with open steps blocks the
+   stop; `--focus-auto off|open|always` merges only `focus.auto` into config.json and is sticky (no
+   flag keeps it); no `skills/*/SKILL.md` contains a dollar sign (the harness mangles `$` in skill text).
+
 9. **The director model is the user's pick, and it sticks.** A plain compose pins the director to
    `fable`; `--director-model opus` pins it to `opus`; a later compose into the same directory with
    no flag keeps `opus` (re-running setup to change integrations must not reset it).
+
+Everything above is the Claude host. `--host kimchi` checks what `compose.py --host kimchi` writes against
+KIMCHI_AGENTS below; the default runs both. `--live` also starts the installed Kimchi against a fake
+local model and checks the tools each composed agent really gets, then installs into an empty HOME and
+checks the guard, the skill and the run prompt there (no real model; it needs Kimchi installed, so it never
+runs by default).
 """
+import argparse
 import json
 import math
 import os
@@ -288,6 +303,19 @@ def check_card_and_main_hooks():
             failures.append("hooks.json %s command contains `${`: %s" % (ev, cmd))
         if re.search(r"\bexec\b", cmd) or not cmd.rstrip().endswith("|| exit 0"):
             failures.append("hooks.json %s command is not fail-open (no `exec`, must end in `|| exit 0`): %s" % (ev, cmd))
+    stop = hook_commands("Stop")
+    if len(stop) != 1:
+        failures.append("hooks.json Stop has %d entries, expected exactly 1 (the focus gate)" % len(stop))
+    else:
+        matcher, cmd = stop[0]
+        if matcher is not None:
+            failures.append("hooks.json Stop should have no matcher, got %r" % matcher)
+        if "hook focus stop" not in cmd or "delegate-kit/bin/dk" not in cmd:
+            failures.append("hooks.json Stop should run `dk hook focus stop`: %s" % cmd)
+        if "python" in cmd or "${" in cmd:
+            failures.append("hooks.json Stop must route through the dk launcher (no python, no `${`): %s" % cmd)
+        if re.search(r"\bexec\b", cmd) or not cmd.rstrip().endswith("|| exit 0"):
+            failures.append("hooks.json Stop command is not fail-open (no `exec`, must end in `|| exit 0`): %s" % cmd)
     pre = hook_commands("PreToolUse")
     if [m for m, _ in pre] != ["Bash|PowerShell"] or "hooks/git_guard.py" not in pre[0][1]:
         failures.append("hooks.json PreToolUse should be exactly the Bash|PowerShell git_guard entry")
@@ -300,7 +328,7 @@ def check_hook_launcher(home, dk):
     sh = shutil.which("sh")
     if not sh:
         return  # check_install already recorded the skip
-    cmds = {ev: hook_commands(ev) for ev in ("SessionStart", "UserPromptSubmit", "PostToolUse")}
+    cmds = {ev: hook_commands(ev) for ev in ("SessionStart", "UserPromptSubmit", "PostToolUse", "Stop")}
     if not all(cmds.values()):
         return  # already reported
     card_cmd, meter_cmd = cmds["SessionStart"][0][1], cmds["UserPromptSubmit"][0][1]
@@ -322,10 +350,11 @@ def check_hook_launcher(home, dk):
     if r.returncode != 0 or r.stdout.strip():
         failures.append("hooks.json UserPromptSubmit command should be a silent no-op without a transcript (rc %d): %s"
                         % (r.returncode, (r.stdout + r.stderr).strip()[:300]))
+    check_focus_stop(home, cmds, env, run)
     with tempfile.TemporaryDirectory() as stale:  # a stale launcher (older dk, no `hook`) exits 2: still exit 0
         fake = Path(stale) / "delegate-kit" / "bin" / "dk"
         fake.parent.mkdir(parents=True)
-        fake.write_text("#!/bin/sh\necho dk: unknown command hook >&2\nexit 2\n", encoding="utf-8", newline="\n")
+        fake.write_bytes(b"#!/bin/sh\necho dk: unknown command hook >&2\nexit 2\n")
         for ev, entries in cmds.items():
             r = run(entries[0][1], dict(os.environ, CLAUDE_CONFIG_DIR=stale), payload)
             if r.returncode != 0 or r.stdout:
@@ -348,11 +377,91 @@ def check_hook_launcher(home, dk):
             if r.returncode != 0:
                 failures.append("dk hook %s must exit 0 (rc %d)" % (junk, r.returncode))
     with tempfile.TemporaryDirectory() as empty:  # setup never ran: fail-open, no output, exit 0
-        for cmd in (card_cmd, meter_cmd):
+        for cmd in (card_cmd, meter_cmd, cmds["Stop"][0][1]):
             r = run(cmd, dict(os.environ, CLAUDE_CONFIG_DIR=empty), payload)
             if r.returncode != 0 or r.stdout or r.stderr:
                 failures.append("hook command is not a silent no-op before setup (rc %d): %s"
                                 % (r.returncode, (r.stdout + r.stderr).strip()[:300]))
+
+
+FOCUS_MD = ("# FOCUS\n## Done when\n- `ok` passes\n## Plan\n- [>] 1. do a\n"
+            '- [ ] LAST. Check every "Done when" line; evidence = proof for each\n'
+            "## Now\ndo a\n## Parked\n## Failures\n## Ask\n")
+
+
+def check_focus_stop(home, cmds, env, run):
+    """The exact hooks.json Stop command, end to end against the throwaway home: silent without
+    focus.json, blocks while a started tracker has open steps."""
+    stop_cmd, meter_cmd = cmds["Stop"][0][1], cmds["UserPromptSubmit"][0][1]
+    with tempfile.TemporaryDirectory() as proj:
+        env = dict(env, CLAUDE_PROJECT_DIR=proj)
+        stop_payload = json.dumps({"hook_event_name": "Stop", "session_id": "fchk", "cwd": proj})
+        r = run(stop_cmd, env, stop_payload)
+        if r.returncode != 0 or r.stdout.strip() or r.stderr.strip():
+            failures.append("hooks.json Stop command should be a silent no-op without focus.json (rc %d): %s"
+                            % (r.returncode, (r.stdout + r.stderr).strip()[:300]))
+        prompt = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "fchk", "cwd": proj,
+                             "prompt": "/delegate-kit:focus check the wiring"})
+        r = run(meter_cmd, env, prompt)
+        try:
+            ctx = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+        except (ValueError, KeyError, TypeError):
+            ctx = ""
+        if r.returncode != 0 or "[FOCUS]" not in ctx or "check the wiring" not in ctx:
+            failures.append("meter UserPromptSubmit command did not start focus for /delegate-kit:focus (rc %d): %s"
+                            % (r.returncode, (r.stdout + r.stderr).strip()[:300]))
+            return
+        (Path(proj) / ".delegate-kit" / "focus.md").write_text(FOCUS_MD, encoding="utf-8")
+        r = run(stop_cmd, env, stop_payload)
+        try:
+            ok = json.loads(r.stdout)["decision"] == "block"
+        except (ValueError, KeyError, TypeError):
+            ok = False
+        if r.returncode != 0 or not ok:
+            failures.append("hooks.json Stop command should block while focus steps are open (rc %d): %s"
+                            % (r.returncode, (r.stdout + r.stderr).strip()[:300]))
+        r = run(stop_cmd, env, json.dumps({"hook_event_name": "Stop", "session_id": "other", "cwd": proj}))
+        if r.returncode != 0 or r.stdout.strip():
+            failures.append("hooks.json Stop command must not block a session that does not own the tracker")
+
+
+def check_focus_auto():
+    """--focus-auto merges only focus.auto into config.json and is sticky."""
+    compose = [sys.executable, str(ROOT / "bin" / "compose.py")]
+    with tempfile.TemporaryDirectory() as home:
+        cfg = Path(home) / "delegate-kit" / "config.json"
+
+        def go(*extra):
+            return subprocess.run(compose + ["--home", home, "--enable", ""] + list(extra),
+                                  capture_output=True, text=True)
+
+        def auto():
+            try:
+                return json.loads(cfg.read_text(encoding="utf-8")).get("focus", {}).get("auto")
+            except (OSError, ValueError, AttributeError):
+                return "<unreadable>"
+
+        r = go()
+        if r.returncode != 0 or auto() != "off":
+            failures.append("a plain compose should leave focus.auto at the default 'off', got %r" % auto())
+            return
+        cfg.write_text('{"meter": {"main": {"enabled": false}}, "focus": {"stale_warn": 3}}', encoding="utf-8")
+        r = go("--focus-auto", "open")
+        doc = json.loads(cfg.read_text(encoding="utf-8")) if cfg.is_file() else {}
+        if r.returncode != 0 or doc != {"meter": {"main": {"enabled": False}}, "focus": {"stale_warn": 3, "auto": "open"}}:
+            failures.append("--focus-auto open must merge only focus.auto: %s %s" % (r.stderr.strip()[:200], doc))
+        r = go()
+        if r.returncode != 0 or auto() != "open":
+            failures.append("--focus-auto is not sticky: a compose without the flag changed focus.auto to %r" % auto())
+        r = go("--focus-auto", "always")
+        if r.returncode != 0 or auto() != "always":
+            failures.append("--focus-auto always did not take effect (got %r)" % auto())
+        if go("--focus-auto", "sometimes").returncode == 0:
+            failures.append("compose accepted --focus-auto sometimes")
+        cfg.unlink()
+        r = go("--focus-auto", "open")
+        if r.returncode != 0 or auto() != "open":
+            failures.append("--focus-auto should create config.json when absent (got %r)" % auto())
 
 
 def check_install():
@@ -377,7 +486,7 @@ def check_install():
         if (dest / "meter_selftest.py").exists():
             failures.append("compose installed meter_selftest.py (dev/CI only; runtime gets meter.py alone)")
         exec_cmds = check_executer_budget(Path(home))
-        for name in ("card.py", "card.md"):
+        for name in ("card.py", "card.md", "focus.py", "kitdir.py"):
             src, got = ROOT / "hooks" / name, dest / name
             if not got.is_file():
                 failures.append("compose did not install %s" % name)
@@ -405,6 +514,8 @@ def check_install():
         if not sh:
             skipped.append("`sh` not on PATH: the dk launcher, hook launcher and executer fail-open run checks did not run")
             return
+        if "card|meter|focus" not in dk.read_text(encoding="utf-8"):
+            failures.append("dk launcher's hook allowlist should be card|meter|focus")
         check_executer_fail_open(exec_cmds, sh)
         r = subprocess.run([sh, dk.as_posix(), "partition", "--help"],
                            capture_output=True, text=True)
@@ -424,6 +535,9 @@ def check_scripts_and_guard():
         r = run_py(ROOT / "bin" / "partition.py", sub, "--help")
         if r.returncode != 0:
             failures.append("partition.py %s --help exited %d:\n%s" % (sub, r.returncode, r.stderr.strip()))
+    r = run_py(ROOT / "hooks" / "git_scan.py", "--selftest")
+    if r.returncode != 0:
+        failures.append("git_scan.py --selftest failed:\n%s" % (r.stdout + r.stderr).strip())
     guard = ROOT / "hooks" / "git_guard.py"
     if not guard.is_file():
         failures.append("hooks/git_guard.py is missing")
@@ -432,7 +546,7 @@ def check_scripts_and_guard():
         if r.returncode != 0:
             failures.append("git_guard.py --selftest failed:\n%s"
                             % (r.stdout + r.stderr).strip())
-    for name in ("partition", "bench"):
+    for name in ("partition", "bench", "squash"):
         r = run_py(ROOT / "bin" / ("%s.py" % name), "--selftest")
         if r.returncode != 0:
             failures.append("%s.py --selftest failed:\n%s"
@@ -451,6 +565,16 @@ def check_scripts_and_guard():
         r = run_py(card, "--selftest")
         if r.returncode != 0:
             failures.append("card.py --selftest failed:" + chr(10) + "%s" % (r.stdout + r.stderr).strip())
+    focus = ROOT / "hooks" / "focus.py"
+    if not focus.is_file():
+        failures.append("hooks/focus.py is missing")
+    else:
+        r = run_py(focus, "--selftest")
+        if r.returncode != 0:
+            failures.append("focus.py --selftest failed:" + chr(10) + "%s" % (r.stdout + r.stderr).strip())
+    for skill in sorted((ROOT / "skills").glob("*/SKILL.md")):
+        if "$" in skill.read_text(encoding="utf-8"):
+            failures.append("%s contains a dollar sign (the harness mangles `$` in skill text)" % skill.relative_to(ROOT))
     manifest = ROOT / "hooks" / "hooks.json"
     try:
         text = manifest.read_text(encoding="utf-8")
@@ -659,7 +783,301 @@ def check_events():
             verify(r, "`sh dk events --json`")
 
 
-def main():
+# What each composed agent must be on Kimchi:
+# (tools, blocked tools, model, thinking, max_turns), composed with no integrations.
+KIMCHI_WEB = {"web_fetch", "web_search"}
+KIMCHI_AGENTS = {
+    "super-thinker": (None, set(), "kimi-k3.1-pro", "max", 10),
+    "thinker": (None, set(), "glm-5.3", "high", 10),
+    "researcher": ({"read", "grep", "find", "bash"}, {"mcp"}, "glm-5.3", "high", 100),
+    "executer": ({"read", "write", "edit", "bash", "grep", "find"}, KIMCHI_WEB | {"mcp"}, "glm-5.3", "high", 150),
+    "partitioner": ({"read", "write", "bash", "grep", "find"}, KIMCHI_WEB | {"mcp"}, "glm-5.3-flash", "high", 80),
+    "bug-hunter": ({"read", "write", "grep"}, KIMCHI_WEB | {"mcp"}, "deepseek-v4.1-flash-1214", "high", 60),
+    "simple-tasks": ({"read", "bash", "grep", "find"}, KIMCHI_WEB | {"mcp"}, "deepseek-v4.1-flash-1214", "low", 100),
+}
+KIMCHI_SERENA = {"researcher", "partitioner", "simple-tasks"}  # agents the Serena fragment applies to
+# Text that is only true on Claude Code.
+CLAUDE_ONLY = re.compile(r"\.claude\b|/delegate-kit:|mcp__\w+__|\b(?:Glob|WebSearch|WebFetch)\b"
+                         r"|`(?:Read|Write|Edit|Bash|Grep|Skill)`|\b(?:Read|Write|Edit|Bash|Grep) tool\b")
+
+
+def compose_kimchi(*args):
+    r = run_py(ROOT / "bin" / "compose.py", "--host", "kimchi", *args)
+    if r.returncode != 0:
+        failures.append("compose.py --host kimchi %s exited %d:\n%s" % (" ".join(map(str, args)), r.returncode, r.stderr.strip()))
+    return r
+
+
+def check_kimchi_agents(folder, enable):
+    found = {p.stem: p for p in Path(folder).glob("*.md")}
+    if set(found) != set(KIMCHI_AGENTS):
+        failures.append("kimchi roster is %s, expected %s" % (sorted(found), sorted(KIMCHI_AGENTS)))
+    for name, path in sorted(found.items()):
+        if name not in KIMCHI_AGENTS:
+            continue
+        tools, blocked, model, thinking, turns = KIMCHI_AGENTS[name]
+        # The allowlist that keeps every other MCP server out; the generic `mcp` tool stays blocked.
+        allowed = [] if blocked & KIMCHI_WEB or tools is None else sorted(KIMCHI_WEB)
+        if "serena" in enable and name in KIMCHI_SERENA:
+            allowed += ["mcp__serena", "serena"]
+        text = path.read_text(encoding="utf-8")
+        head = text.split("---", 2)[1].strip().splitlines()
+        fm = dict((k, v.strip()) for k, _, v in (line.partition(":") for line in head))
+        want = {"models": '["kimchi-dev/%s"]' % model, "thinking": thinking, "max_turns": str(turns),
+                "skills": "false"}
+        if tools is None:
+            want.update(tools="none", extensions="false")
+        else:
+            for key, names in (("tools", tools), ("disallowed_tools", blocked),
+                               ("extensions", set(allowed or ["delegate-kit"]))):
+                got = fm.get(key, "").split(", ") if fm.get(key) else []
+                if set(got) != names or len(got) != len(names):
+                    failures.append("kimchi %s (--enable %r): %s is %s, expected %s" % (name, enable, key, got, sorted(names)))
+            want.update({k: fm.get(k) for k in ("tools", "disallowed_tools", "extensions") if k in fm})  # judged just above
+        got = {k: v for k, v in fm.items() if k != "description"}
+        if got != want or not fm.get("description"):
+            failures.append("kimchi %s (--enable %r): frontmatter %s, expected %s plus a description" % (name, enable, got, want))
+        for m in CLAUDE_ONLY.finditer(text):
+            failures.append("kimchi %s (--enable %r) still says %r" % (name, enable, m.group(0)))
+
+
+def check_kimchi_assets(home):
+    """The skill, run prompt and guard extension, as installed."""
+    text = {}
+    for rel in ("skills/subagents/SKILL.md", "skills/subagents/partition.md", "prompts/delegate-kit-run.md",
+                "extensions/delegate-kit-guard.js"):
+        path = home / rel
+        if not path.is_file():
+            failures.append("kimchi install did not write %s" % rel)
+            return
+        text[rel] = path.read_text(encoding="utf-8")
+        for m in re.finditer(CLAUDE_ONLY.pattern + r"|claude --agent|dk bench|<!-- delegate-kit:|maxTurns", text[rel]):
+            if rel.endswith(".md"):
+                failures.append("kimchi %s still says %r" % (rel, m.group(0)))
+    for name, (_, _, model, thinking, _) in KIMCHI_AGENTS.items():
+        if "| %s | `kimchi-dev/%s` | %s |" % (name, model, thinking) not in text["skills/subagents/SKILL.md"]:
+            failures.append("the kimchi skill's table does not give %s its model" % name)
+    if "$ARGUMENTS" not in text["prompts/delegate-kit-run.md"]:
+        failures.append("the kimchi run prompt does not take the objective")
+    m = re.search(r"^const PYTHON = (.+);\nconst SCAN = (.+);$", text["extensions/delegate-kit-guard.js"], re.M)
+    if not m:
+        failures.append("the kimchi guard extension was not given its paths")
+        return
+    for command, denied in (("git push", True), ("git status", False)):  # exactly as the extension runs it
+        r = subprocess.run([json.loads(m.group(1)), "-I", "-S", json.loads(m.group(2))],
+                           input=json.dumps({"command": command}), capture_output=True, text=True)
+        if r.returncode != 0 or bool(r.stdout) != denied:
+            failures.append("installed git_scan on %r: rc %d, output %r" % (command, r.returncode, r.stdout + r.stderr))
+
+
+def check_kimchi_backup():
+    """Files the user already had survive every later install, and our own are not backed up."""
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        backup = home / "delegate-kit" / "backup"
+        for rel in ("agents/thinker.md", "skills/subagents/SKILL.md", "skills/subagents/extra.md"):
+            (home / rel).parent.mkdir(parents=True, exist_ok=True)
+            (home / rel).write_text("mine\n", encoding="utf-8")
+
+        def state():
+            return {p.relative_to(home).as_posix(): p.read_bytes() for p in home.rglob("*") if p.is_file()}
+
+        before = state()
+        compose_kimchi("--home", home, "--enable", "", "--dry-run")
+        if state() != before:
+            failures.append("compose --host kimchi --dry-run changed files")
+        compose_kimchi("--home", home, "--enable", "")
+        compose_kimchi("--home", home, "--enable", "serena")
+        want = ["agents/thinker.md.1", "skills/subagents.1/SKILL.md", "skills/subagents.1/extra.md"]
+        got = sorted(p.relative_to(backup).as_posix() for p in backup.rglob("*") if p.is_file())
+        if got != want or any((backup / rel).read_text(encoding="utf-8") != "mine\n" for rel in got):
+            failures.append("kimchi backup holds %s, expected the user's files %s" % (got, want))
+        if (home / "skills/subagents/extra.md").exists():
+            failures.append("kimchi install left the old skill's files beside the new one")
+        (home / "agents/thinker.md").write_text("edited\n", encoding="utf-8")
+        compose_kimchi("--home", home, "--enable", "")
+        second = backup / "agents/thinker.md.2"
+        if not second.is_file() or second.read_text(encoding="utf-8") != "edited\n":
+            failures.append("a hand-edited kimchi agent was not backed up separately")
+
+
+def check_kimchi_install():
+    """`--host kimchi --home` installs a launcher whose scripts use their own kit dir."""
+    with tempfile.TemporaryDirectory() as tmp:
+        home, other = Path(tmp).resolve() / "with space", Path(tmp).resolve() / "claude"
+        if compose_kimchi("--home", home, "--enable", "").returncode != 0:
+            return
+        kit = home / "delegate-kit"
+        check_kimchi_assets(home)
+        want = {"dk", "kitdir.py", "git_scan.py", "partition.py", "squash.py", "events.py"}
+        got = {p.name for p in (kit / "bin").iterdir()}
+        if got != want or (kit / "config.json").exists():
+            failures.append("kimchi install has %s in bin/, expected %s and no config.json" % (sorted(got), sorted(want)))
+        sh = shutil.which("sh")
+        if not sh:
+            skipped.append("`sh` not on PATH: the Kimchi dk launcher did not run")
+            return
+        # The path agents are told to use works as written, and CLAUDE_CONFIG_DIR does not redirect it.
+        m = re.search(r"`(sh [^`]*/bin/dk) partition", (home / "agents" / "executer.md").read_text(encoding="utf-8"))
+        if not m:
+            failures.append("the kimchi executer does not name the dk launcher")
+            return
+        for folder, value in ((kit, 11111), (other / "delegate-kit", 22222)):
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "calibration.json").write_text(json.dumps({"overhead": value, "hop_tokens": 1000}), encoding="utf-8")
+        proj = Path(tmp) / "proj"
+        proj.mkdir()
+        (proj / "a.py").write_text("x = 1\n", encoding="utf-8")
+        (proj / "wus.json").write_text('[{"id": "W1", "kind": "apply", "seeds": {"paths": ["a.py"]}}]', encoding="utf-8")
+        env = dict(os.environ, CLAUDE_CONFIG_DIR=str(other))
+        r = subprocess.run([sh, "-c", m.group(1) + " partition auto --wu wus.json --out-dir out"],
+                           cwd=proj, env=env, capture_output=True, text=True)
+        try:
+            overhead = json.loads((proj / "out" / "partition.json").read_text(encoding="utf-8"))["params"]["overhead"]
+        except (OSError, ValueError, KeyError):
+            overhead = None
+        if r.returncode != 0 or overhead != 11111:
+            failures.append("kimchi `dk partition auto` (rc %d) used overhead %r, expected its own calibration.json's 11111: %s"
+                            % (r.returncode, overhead, (r.stdout + r.stderr).strip()[:300]))
+
+
+def check_kimchi_mcp_detection():
+    with tempfile.TemporaryDirectory() as home:
+        for servers, want in (({"__kimchi-studio-connector__serena": {"url": "x"}}, True),
+                              ({"serena": {"disabled": True}}, False), ({"serenade": {}}, False)):
+            (Path(home) / "mcp.json").write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+            env = dict(os.environ, HOME=home, USERPROFILE=home)
+            r = subprocess.run([sys.executable, str(ROOT / "bin" / "compose.py"), "--host", "kimchi", "--home", home, "--list"],
+                               capture_output=True, text=True, env=env)
+            try:
+                got = {f["name"]: f["mcp_present"] for f in json.loads(r.stdout)["fragments"]}["serena"]
+            except (ValueError, KeyError):
+                got = None
+            if got is not want:
+                failures.append("compose --host kimchi --list with servers %s: serena present = %r, expected %r %s"
+                                % (list(servers), got, want, r.stderr.strip()[:200]))
+
+
+def check_kimchi_live():
+    """Spawn every composed agent in the installed Kimchi and compare the tools the model was offered."""
+    sys.path.insert(0, str(ROOT / "research"))
+    import kimchi_probe as probe
+    kimchi = probe.find_kimchi()
+    if not kimchi:
+        failures.append("--live: kimchi is not installed (not on PATH)")
+        return
+    ids = {name: "A%d" % i for i, name in enumerate(KIMCHI_AGENTS)}
+    scripts = {i: [] for i in ids.values()}
+    scripts[ids["executer"]] = [probe.bash("echo DKBLOCKME")]
+    scripts["MAIN"] = [probe.agent(name, i, model="mock/call") for name, i in ids.items()]
+    seen, _, stderr, _ = probe.run_kimchi(
+        kimchi, scripts, lambda folder: compose_kimchi("--out", folder, "--enable", ""))
+    first = {}
+    for item in seen:
+        first.setdefault(item["script"], item)
+    for name, i in ids.items():
+        tools, blocked, _, thinking, _ = KIMCHI_AGENTS[name]
+        if i not in first:
+            failures.append("--live: kimchi never ran %s %s" % (name, stderr.strip()[-300:]))
+            continue
+        got = set(first[i]["tools"])
+        want = set() if tools is None else tools | (KIMCHI_WEB - blocked)
+        if got != want:
+            failures.append("--live: %s was given %s, expected %s" % (name, sorted(got), sorted(want)))
+        if first[i]["model"] != "call" or first[i]["effort"] != thinking:
+            failures.append("--live: %s ran model %r with thinking %r, expected the call's model and %r"
+                            % (name, first[i]["model"], first[i]["effort"], thinking))
+    last = [item for item in seen if item["script"] == ids["executer"]][-1:]
+    if not last or "dk-probe-blocked" not in " ".join(last[0]["results"]):
+        failures.append("--live: an extension could not block the executer's bash, so a git guard would not work")
+    check_kimchi_live_install(probe, kimchi)
+    print("live: kimchi %s spawned %d of %d composed agents" % (probe.kimchi_version(kimchi), len(set(first) & set(ids.values())), len(ids)))
+
+
+def check_kimchi_live_install(probe, kimchi):
+    """Install to the default path under an empty HOME and run Kimchi there. It has no login, so it can't
+    reach a real model. The folder is no git repository, so a push that gets through fails harmlessly."""
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp).resolve() / "home"
+        home.mkdir()
+        env = dict(HOME=str(home), USERPROFILE=str(home), KIMCHI_CODING_AGENT_DIR="", KIMCHI_API_KEY="")
+        r = subprocess.run([sys.executable, str(ROOT / "bin" / "compose.py"), "--host", "kimchi"],
+                           capture_output=True, text=True, env=dict(os.environ, **env))
+        if r.returncode != 0:
+            failures.append("--live: compose to the default kimchi folder exited %d: %s" % (r.returncode, r.stderr.strip()))
+            return
+        push = probe.bash("git push")
+        scripts = {"MAIN": [push, probe.agent("executer", "SUB", model="mock/call")], "SUB": [push, probe.bash("echo fine")],
+                   "FORK": [probe.bash("echo pad")] * 2 + [push], "RUN": []}  # the fork already holds MAIN's two calls
+
+        def run(label, want, prompt="SCRIPT:MAIN", args=()):
+            """`want`: script -> whether the guard must block its push."""
+            seen, _, stderr, _ = probe.run_kimchi(kimchi, scripts, lambda folder: None, prompt=prompt, args=args, env=env)
+            for script, blocked in want.items():
+                results = " ".join(([item for item in seen if item["script"] == script] or [{"results": ["<never ran>"]}])[-1]["results"])
+                if ("git_guard:" in results) != blocked or ("not a git repository" in results) == blocked:
+                    failures.append("--live %s: the push in %s should %s: %s" % (label, script, "be blocked" if blocked else "run", results[:300]))
+            return seen, stderr
+
+        # The allow rule compose suggests lets an agent run `dk partition`, and nothing else.
+        rule = re.search(r'^  ("bash\(.*")$', r.stdout, re.M)
+        if not rule:
+            failures.append("--live: compose did not print the permission rule for dk partition")
+            return
+        rules = home / ".config/kimchi/harness/permissions.json"
+        rules.write_text('{"allow": ["write", %s]}' % rule.group(1), encoding="utf-8")
+        dk = "sh ~/.config/kimchi/harness/delegate-kit/bin/dk "
+        wus = '[{"id": "W1", "kind": "apply", "seeds": {"paths": ["a.py"]}}]'
+        seen = probe.run_kimchi(kimchi, {
+            "MAIN": [probe.agent("partitioner", "DK", model="mock/call")],
+            "DK": [("write", {"path": "wus.json", "content": wus}),
+                   probe.bash("cd . && " + dk + "partition auto --wu wus.json --out-dir out"), probe.bash("sh ./other.sh")],
+        }, lambda folder: None, env=dict(env, KIMCHI_PERMISSIONS="auto"))[0]
+        rules.unlink()
+        got = ([item["results"] for item in seen if item["script"] == "DK"] or [[]])[-1]
+        if len(got) != 3 or "1 WUs -> 1 clusters" not in got[1] or "Blocked" not in got[2]:
+            failures.append("--live: with the suggested rule, dk partition should run and other scripts should not: %s" % got)
+
+        saved = Path(tmp) / "sessions"
+        seen, _ = run("saved session", {"MAIN": False, "SUB": True}, args=("--session-dir", str(saved)))
+        if not seen or "delegate-kit subagent fleet" not in seen[0]["system"]:
+            failures.append("--live: the subagents skill is not offered to the main session")
+        run("unsaved session", {"MAIN": False, "SUB": True}, args=("--no-session",))
+        mains = [p for p in saved.rglob("*.jsonl") if "kimchi:subagent-session" not in p.read_text(encoding="utf-8").split("\n")[1]]
+        if len(mains) != 1:
+            failures.append("--live: expected one main session file, found %d" % len(mains))
+        else:  # a fork's header names a parent session, like a subagent's, but it is the user's own
+            run("forked session", {"FORK": False}, "SCRIPT:FORK", ("--fork", str(mains[0]), "--session-dir", str(saved / "fork")))
+        seen, _ = run("run prompt", {}, "/delegate-kit-run fix SCRIPT:RUN now")
+        if not seen or "as the director" not in seen[0]["user"] or "> fix SCRIPT:RUN now" not in seen[0]["user"]:
+            failures.append("--live: /delegate-kit-run did not expand")
+        (home / ".config/kimchi/harness/delegate-kit/bin/git_scan.py").unlink()
+        _, stderr = run("broken guard", {"SUB": False})
+        if "the git guard could not run" not in stderr:
+            failures.append("--live: a broken guard gave no warning: %s" % stderr.strip()[-300:])
+
+
+def check_kimchi(live):
+    for enable in ("", all_integrations()):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            for out in (a, b):
+                compose_kimchi("--out", out, "--enable", enable)
+            for pa in sorted(Path(a).glob("*.md")):
+                pb = Path(b) / pa.name
+                if not pb.is_file() or pa.read_bytes() != pb.read_bytes():
+                    failures.append("kimchi %s is not byte-identical across two composes" % pa.name)
+            check_kimchi_agents(a, enable)
+            for flag in (("--director-model", "opus"), ("--focus-auto", "open")):
+                if run_py(ROOT / "bin" / "compose.py", "--host", "kimchi", "--out", a, *flag).returncode == 0:
+                    failures.append("compose --host kimchi accepted %s, which does nothing there" % flag[0])
+    check_kimchi_install()
+    check_kimchi_backup()
+    check_kimchi_mcp_detection()
+    if live:
+        check_kimchi_live()
+
+
+def check_claude():
     enable = all_integrations()
     with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
         first = compose_into(a, enable)
@@ -722,11 +1140,26 @@ def main():
 
     check_serena_fragment()
     check_director_model()
+    check_focus_auto()
     check_install()
     check_scripts_and_guard()
     check_bench_summary()
     check_card_and_main_hooks()
     check_events()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Regression checks for the composed agents and the scripts.")
+    ap.add_argument("--host", choices=("all", "claude", "kimchi"), default="all")
+    ap.add_argument("--live", action="store_true", help="also spawn the Kimchi agents in the installed Kimchi (fake model)")
+    ap.add_argument("--allow-skip", action="store_true", help="pass even when a check could not run here")
+    args = ap.parse_args()
+    if args.live and args.host == "claude":
+        ap.error("--live is a Kimchi check")
+    if args.host != "kimchi":
+        check_claude()
+    if args.host != "claude":
+        check_kimchi(args.live)
 
     if failures:
         print("FAIL (%d)" % len(failures))
@@ -736,12 +1169,16 @@ def main():
     if skipped:
         for note in skipped:
             print("SKIPPED: " + note)
-        if "--allow-skip" not in sys.argv[1:]:
+        if not args.allow_skip:
             print("FAIL: %d check(s) could not run; install `sh` (Git Bash) or pass --allow-skip" % len(skipped))
             return 1
         print("WARNING: passing with skipped checks (--allow-skip); this is NOT a full pass")
+    if args.host == "kimchi":
+        print("ok: kimchi agents match the table and are deterministic; launcher, guard scanner, skill, prompt and backups work; MCP detection works")
+        return 0
     print("ok: composition is deterministic; every agent has a real tools: grant; "
-          "partition tooling installs and runs; git guard wired; card and main-meter hooks wired; director model selectable and sticky")
+          "partition tooling installs and runs; git guard wired; card and main-meter hooks wired; director model selectable and sticky; focus wired (Stop gate, launcher, --focus-auto sticky)"
+          + ("; kimchi agents match the table" if args.host == "all" else ""))
     return 0
 
 
