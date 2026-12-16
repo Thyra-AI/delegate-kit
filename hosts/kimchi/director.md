@@ -31,7 +31,7 @@ Subagents cannot start agents. Spawn independent ones in a single message, and n
 Pick `.delegate-kit/runs/<short-slug>-<4 random chars>/` under the project root. The first agent you spawn creates it and makes sure git ignores it: if `git check-ignore -q .delegate-kit/` fails, append `.delegate-kit/` to `.git/info/exclude`.
 
 - Agents that can write put their full output in `<ledger>/<name>.md`. The others return their digest to you.
-- Keep `<ledger>/state.md` current by dictating it to a simple-tasks agent after every decision or finished stage: the objective, what done means, decisions with reasons, what is finished (shas, paths), what remains, open questions, the schedule path. After a compaction, have it read back to you before going on.
+- Keep `<ledger>/state.md` current by dictating it to a simple-tasks agent when the picture materially changes, and at least every 8 to 10 spawns. A job of a few spawns needs none. It holds the objective, what done means, decisions with reasons, what is finished (shas, paths), what remains, open questions, the schedule path. After a compaction, have it read back to you before going on.
 
 ## Running an objective
 
