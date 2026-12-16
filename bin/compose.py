@@ -88,6 +88,7 @@ class HostProfile:
     unasked_tools: tuple = ()
     # agent -> (model, thinking, max_turns); replaces the template's model, effort and maxTurns.
     agents: dict = field(default_factory=dict)
+    director_model: str = ""  # for a host whose director is a session started by a launcher, not an agent
     # (text as written for Claude, text for this host), applied to composed agents and skill text.
     text: tuple = ()
     notes: dict = field(default_factory=dict)  # agent -> text appended to its prompt
@@ -109,9 +110,9 @@ KIMCHI = HostProfile(
     name="kimchi",
     title="Kimchi",
     setup="compose.py --host kimchi",
-    lib_scripts=("kitdir", "git_scan"),
-    # No `bench` (it reads Claude transcripts) and no hook scripts (they read Claude hook payloads) yet.
-    scripts=("partition", "squash", "events"),
+    scripts=SCRIPTS,
+    # The hook scripts are modules here: kimchi_hook.py, which the session extension runs, calls them.
+    lib_scripts=("kitdir", "git_scan", "kimchi_hook", *HOOK_SCRIPTS),
     # Subagents never get the Agent tool, so the main session has to be the director.
     skip_agents=frozenset({"director"}),
     tools={
@@ -120,6 +121,7 @@ KIMCHI = HostProfile(
         "Skill": None,  # only there because Claude refuses to spawn an agent with no tools
     },
     unasked_tools=("web_fetch", "web_search", "mcp"),
+    director_model="kimchi-dev/kimi-k3.1-pro",
     # Every agent needs max_turns: Kimchi stops an agent without one after 30 turns.
     agents={
         "super-thinker": ("kimchi-dev/kimi-k3.1-pro", "max", 10),
@@ -136,23 +138,24 @@ KIMCHI = HostProfile(
         (" Your one tool, `Skill`, is granted only because the harness refuses to spawn an agent with none; "
          "you should not need it.", " You have no tools."),
         ("/delegate-kit:setup", "compose.py --host kimchi"),
+        ("/delegate-kit:focus", "/delegate-kit-focus"),
     ),
     assets=(
         ("hosts/kimchi/guard.js", "extensions/delegate-kit-guard.js"),
+        ("hosts/kimchi/session.js", "extensions/delegate-kit-session.js"),
+        ("hosts/kimchi/card.md", "delegate-kit/bin/card.md"),  # beside card.py, which reads it
+        ("hosts/kimchi/director.md", "delegate-kit/director.md"),
+        ("hosts/kimchi/director.sh", "delegate-kit/bin/director"),
         ("hosts/kimchi/run.md", "prompts/delegate-kit-run.md"),
+        ("hosts/kimchi/focus.md", "prompts/delegate-kit-focus.md"),
+        ("skills/focus/SKILL.md", "skills/focus/SKILL.md"),
         ("hosts/kimchi/SKILL.md", "skills/subagents/SKILL.md"),
         ("skills/subagents/partition.md", "skills/subagents/partition.md"),
     ),
     asset_edits={
         "skills/subagents/partition.md": (
-            (r"The executer's runtime budget \([^\n]*?\) is only a backstop\.",
-             "Nothing measures an agent's context on Kimchi, so this is the only control."),
-            (r"The gate applies to the main agent and the director alike: before", "Before"),
-            (r" The director has no tools, so it always spawns the partitioner\.", ""),
-            (r"; that links a transcript to its piece, and `dk bench --plan` reads it\.", "."),
-            (r" `dk bench <session-or-agent-jsonl>` shows[^\n]*?estimated vs actual per piece\.", ""),
+            (r"`maxTurns: 150`", "a 150-turn limit"),
             (r"`director-state\.md` or your scratch notes", "the run's `state.md` or your scratch notes"),
-            (r"9\. \*\*Calibrate\.\*\*[^\n]*\n\n10\. \*\*Measure\.\*\*[^\n]*\n\n", ""),
             (r"stopped at `maxTurns` returns no report", "hit its turn limit may return no report"),
             (r"- \*\*Who can wait\.\*\*[^\n]*\n", ""),
             (r"A plugin hook blocks", "An extension blocks"),
@@ -169,13 +172,9 @@ KIMCHI = HostProfile(
                        "`partition.json` or `schedule.json` by hand instead, and don't read the script to imitate it: "
                        "the caller can get the command approved.",
         "executer": "- A `bash` call is stopped after 120 seconds unless you pass `timeout` (in seconds). Pass one for "
-                    "builds and test suites; if a call timed out, raise it rather than retrying as is.\n"
-                    "- Nothing measures your context here, so the size-budget notes never arrive. Keep the budget "
-                    "yourself: commit finished parts about every 40 tool calls, and after about 60 finish the step, "
-                    "commit, and return a `SIZE-HANDBACK`.",
+                    "builds and test suites; if a call timed out, raise it rather than retrying as is.",
         "simple-tasks": "- A `bash` call is stopped after 120 seconds unless you pass `timeout` (in seconds). Pass one "
-                        "for builds and test suites; if a call timed out, raise it rather than retrying as is.\n"
-                        "- `dk bench` and calibration are not available here. If asked for them, say so.",
+                        "for builds and test suites; if a call timed out, raise it rather than retrying as is.",
     },
     allow_rule=f"bash(sh {KIT_TEXT}/bin/dk partition *)",
     mcp_note="On this harness the whole `{server}` MCP server is one tool, `mcp__{server}` (the name may carry a "
@@ -275,9 +274,17 @@ def render_asset(here: Path, source: str, host: HostProfile, config: Path) -> st
         if n != 1:
             raise ValueError(f"{source}: the {host.title} edit {pattern!r} matched {n} times, expected 1; "
                              "update HostProfile.asset_edits")
-    if source.endswith(".js"):
-        scan = posix(config / "delegate-kit" / "bin" / "git_scan.py")
-        return text.replace("__PYTHON__", json.dumps(sys.executable or "python3")).replace("__SCAN__", json.dumps(scan))
+    if source.endswith((".js", ".sh")):
+        kit_bin = config / "delegate-kit" / "bin"
+        values = {
+            "__PYTHON__": json.dumps(sys.executable or "python3"),
+            "__SCAN__": json.dumps(posix(kit_bin / "git_scan.py")),
+            "__HOOK__": json.dumps(posix(kit_bin / "kimchi_hook.py")),
+            "__DIRECTOR_MODEL__": host.director_model,
+        }
+        for placeholder, value in values.items():
+            text = text.replace(placeholder, value)
+        return text
     if ROSTER_MARKER in text:
         text = text.replace(ROSTER_MARKER, roster_table(host, here / "templates" / "agents"))
     return render_text(text, host, config)
@@ -791,7 +798,7 @@ def install_scripts(here: Path, config: Path, dry_run: bool, host: HostProfile =
     for name in files_present:
         shutil.copyfile(here / "hooks" / name, dest / name)
         print(f"wrote {dest / name}")
-    if host.hook_scripts:  # config.json only holds settings for the hooks
+    if "meter" in hooks_present:  # config.json only holds settings for the hooks
         write_config_defaults(here, config)
     write_lf(launcher, launcher_text(sys.executable or "python3", host))
     launcher.chmod(launcher.stat().st_mode | stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
@@ -857,8 +864,8 @@ def main() -> int:
     ap.add_argument("--no-backup", action="store_true")
     args = ap.parse_args()
 
-    if host is not CLAUDE and (args.director_model or args.focus_auto):
-        ap.error(f"--director-model and --focus-auto do not apply to --host {host.name}")
+    if host is not CLAUDE and args.director_model:
+        ap.error(f"--director-model does not apply to --host {host.name}")
 
     fragments = discover(args.integrations)
 
@@ -1027,6 +1034,8 @@ def main() -> int:
         print(f"director model: {director_model}")
     if launcher:
         print(f"launcher: {posix(launcher)}")
+        if host.director_model:
+            print(f"director mode: sh {posix(launcher.with_name('director'))}")
         if host is CLAUDE and not args.home and config != Path.home() / ".claude":
             print(
                 f"warning: agents call ~/.claude/delegate-kit/bin/dk, but this install is under {config}; "

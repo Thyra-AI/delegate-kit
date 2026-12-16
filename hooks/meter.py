@@ -221,6 +221,9 @@ def transcript_for(payload, role):
 
 
 def context_of(payload, role):
+    known = payload.get("context_tokens")  # Kimchi reports it; Claude Code never sends it
+    if isinstance(known, int) and not isinstance(known, bool):
+        return known
     path, side = transcript_for(payload, role)
     if not path or not os.path.isfile(path):
         return None
@@ -322,12 +325,20 @@ def _summary_at(payload):
 MAIN_NUDGE_EVENTS = ("UserPromptSubmit", "PostToolUse", "PreToolUse")
 
 
+def _fit_window(cfg, window):
+    """Lower the main thresholds for a model whose window is too small for them. Only Kimchi sends `window`."""
+    if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+        cfg["delegate_at"] = min(cfg["delegate_at"], window // 2)
+        cfg["compact_at"] = min(cfg["compact_at"], window * 3 // 4)
+    return cfg
+
+
 def main_nudge(payload):
     """Main-agent ladder for one hook payload. Returns the nudge text or None. Never raises."""
     try:
         if not isinstance(payload, dict) or payload.get("agent_id"):
             return None
-        cfg = load_config("main")
+        cfg = _fit_window(load_config("main"), payload.get("context_window"))
         if not cfg["enabled"]:
             return None
         sid = payload.get("session_id")

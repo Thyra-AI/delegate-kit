@@ -84,8 +84,10 @@ It installs into `~/.config/kimchi/harness` (or `$KIMCHI_CODING_AGENT_DIR`). Res
 | `agents/*.md` | the seven workers; `researcher` replaces Kimchi's built-in Researcher |
 | `skills/subagents/` | the playbook, written for Kimchi, with the model to pass for each agent |
 | `prompts/delegate-kit-run.md` | `/delegate-kit-run [--plan-only] <objective>` |
+| `prompts/delegate-kit-focus.md`, `skills/focus/` | `/delegate-kit-focus <task>`: the [focus tracker](#focus--keep-a-weak-model-on-the-task) |
 | `extensions/delegate-kit-guard.js` | the git guard: blocks pushes and destructive git in subagents, never in your session |
-| `delegate-kit/` | the `dk` launcher and its scripts, `backup/`, and the list of installed files |
+| `extensions/delegate-kit-session.js` | the session card, the size meter and focus tracking |
+| `delegate-kit/` | the `dk` and `director` launchers, their scripts, `config.json`, `backup/`, and the list of installed files |
 
 Outside the project folder, Kimchi's safety check may stop an agent from running the partition planner. In an interactive
 session you are asked. To allow it for good, add this to `"allow"` in `~/.config/kimchi/harness/permissions.json`
@@ -100,10 +102,13 @@ Anything of yours at those paths is moved to `delegate-kit/backup/` first. To un
 
 What differs from Claude Code:
 
-- **No `director` agent.** Kimchi never lets a subagent spawn others, so your session is the director.
+- **No `director` agent.** Kimchi never lets a subagent spawn others, so your session is the director. For a session that can
+  *only* direct, with no file or shell tools, start Kimchi with `sh ~/.config/kimchi/harness/delegate-kit/bin/director`.
 - **The model is passed on every spawn.** Kimchi ignores the model in an agent's file; the skill tells the main session which to pass.
 - **MCP.** An agent reaches only the servers an enabled integration grants it. The others are kept out.
-- **Not there yet:** the size meter, focus tracking, the session card and `dk bench`.
+- **The size meter fits the model.** It lowers its thresholds for a model with a small context window.
+- **`dk bench` has no prices for Kimchi's models.** It shows tokens, and `UNPRICED` until you pass `--price`.
+- **Unsaved sessions** (`--no-session`) have no executer meter, because nothing there says which agent is running.
 
 The harness behaviour was tested on Kimchi 1.63.0 with a scripted model (`python bin/check.py --host kimchi --live` repeats
 it). The choice of models is a starting point, not benchmarked.
@@ -393,13 +398,13 @@ A `SIZE-HANDBACK` report (done / remaining with `path:line` anchors / commits / 
 | `dk partition auto` | Greps each unit's seeds, collects per-file sizes, importers and tests, then layers, clusters and warns. Shows est $ and cumulative input per cluster. Writes `partition.json`. |
 | `dk partition show <Cn>` | One cluster, compact: primary files, hit lines, the scoped test command, its siblings. This is what goes in a brief. |
 | `dk partition check --after` | Audits the commits after the run against the plan: `COLLISION`, `UNPLANNED` and `UNTAGGED` work. |
-| `dk bench` | Reads your Claude Code transcripts (a subagent `.jsonl`, a session, or a session id) and reports, per agent, requests, tool calls, peak context, cumulative input and cost. `--json` for machine output, `--price MODEL=IN,OUT,CW,CR` to override the rates. With `--plan schedule.json` it prints estimated vs actual per piece, matching agents to pieces by the `[Wn]` tag in their description. |
+| `dk bench` | Reads your Claude Code or Kimchi transcripts (a subagent `.jsonl`, a session, or a session id) and reports, per agent, requests, tool calls, peak context, cumulative input and cost. `--json` for machine output, `--price MODEL=IN,OUT,CW,CR` to override the rates. With `--plan schedule.json` it prints estimated vs actual per piece, matching agents to pieces by the `[Wn]` tag in their description. |
 | `dk partition calibrate --bench <bench.json> --plan <schedule.json>` | Refits the estimate constants from real runs (`bench.json` is `dk bench <session> --json`) and writes them to `~/.claude/delegate-kit/calibration.json`, which `plan` loads automatically. Worth running after every partitioned run. |
 | `dk squash` | Folds the run's commits into one per tag. See below. |
 
 **`dk events`.** Summarises the context meter's event log: totals, then counts by role, level and UTC day, and the last N events. `dk events [--since YYYY-MM-DD] [--last N] [--json] [--file PATH]`. Without `--file` it reads the log in the kit directory the script is installed in, else `$CLAUDE_CONFIG_DIR/delegate-kit`, else `~/.claude/delegate-kit`. An unpadded `--since` (`2026-7-3`) is accepted and normalised; an unreadable log (or a directory) exits 1 with `dk events: cannot read ...`.
 
-**`dk bench --summary`.** Aggregates a whole period instead of one session: `dk bench --summary --since YYYY-MM-DD [--project SLUG] [--json]` scans `<CLAUDE_CONFIG_DIR or ~/.claude>/projects` (or one project's folder) and prints a row per agent type (runs, requests, tool calls, peak context p50/p90, output, cost), then main, workers and TOTAL, plus how many forked transcript copies it removed so they are not double-counted. `--since` is a UTC date applied per response and tool call, and is required; combining `--summary` with a PATH or `--plan` is an error.
+**`dk bench --summary`.** Aggregates a whole period instead of one session: `dk bench --summary --since YYYY-MM-DD [--project SLUG] [--json]` scans `<CLAUDE_CONFIG_DIR or ~/.claude>/projects` (or one project's folder; on Kimchi, its `sessions/` folder) and prints a row per agent type (runs, requests, tool calls, peak context p50/p90, output, cost), then main, workers and TOTAL, plus how many forked transcript copies it removed so they are not double-counted. `--since` is a UTC date applied per response and tool call, and is required; combining `--summary` with a PATH or `--plan` is an error.
 
 **Several runs at once.** `dk partition calibrate` takes `--bench` and `--plan` more than once (or `--bench a.json b.json`), so one refit can pool many runs: pass one plan for all benches, or one plan per bench. It prints `unjoined: Cn [Wn]: <reason>` for plan pieces with no bench row and `unmatched agent in <file>` for agents whose tag is in no plan. Each `calibration.json` entry records its `source`, and `n_rows` is the pooled, de-duplicated count that the n>=10 guard checks.
 
@@ -738,8 +743,9 @@ delegate-kit/
 │   ├── card.py              # SessionStart: emits card.md, resets meter levels on compact, focus re-inject (--selftest)
 │   ├── card.md              # the delegation card, at most 250 tokens
 │   ├── focus.py             # focus tracker library + Stop gate: `focus.py stop` (--selftest)
+│   ├── kimchi_hook.py       # runs the card, meter and focus rules for the Kimchi extension (--selftest)
 │   └── kitdir.py            # where the kit keeps its files; shared by the hooks and bin/ scripts
-├── hosts/kimchi/            # what only Kimchi gets: guard extension, skill, run prompt
+├── hosts/kimchi/            # what only Kimchi gets: extensions, skill, prompts, card, director launcher
 ├── commands/
 │   ├── setup.md             # /delegate-kit:setup
 │   ├── run.md               # /delegate-kit:run — hand an objective to the director

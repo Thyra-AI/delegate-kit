@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bench.py - per-agent cost report from real Claude Code transcripts.
+"""bench.py - per-agent cost report from real Claude Code or Kimchi transcripts.
 
     python bin/bench.py PATH [--json] [--plan partition.json] [--price sonnet=2,10,2.5,0.2 ...]
     python bin/bench.py --summary --since YYYY-MM-DD [--project SLUG] [--json]
@@ -39,11 +39,17 @@ another file, with no marker field, so a response counts once globally by `messa
 `requestId`), a tool call once by `tool_use.id`; sidechain lines are counted from subagents/ only. A
 `compact_boundary` does not reset ids; it starts a new context-peak segment.
 
+Kimchi (detected per file): one entry per response with final usage, so nothing is estimated. Subagent
+transcripts sit beside their parent's; the parent's `subagents:record` entries name them. Session ids and
+--summary look under <config>/sessions/ instead of projects/ when this file is installed on Kimchi or
+--host kimchi is given. Kimchi models have no default price: give --price, or the cost shows as UNPRICED.
+
 Stdlib only, Python >= 3.8.
 """
 import argparse
 import collections
 import datetime
+import functools
 import glob
 import hashlib
 import json
@@ -53,7 +59,7 @@ import sys
 import tempfile
 
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "hooks"))  # checkout layout
-from kitdir import config_dir  # noqa: E402  (installed: beside this file)
+from kitdir import config_dir, kit_dir  # noqa: E402  (installed: beside this file)
 
 # $/MTok: input, output, cache write, cache read. UNVERIFIED defaults.
 PRICES = collections.OrderedDict([
@@ -89,6 +95,74 @@ def parse_ts(s):
     return ts.replace(tzinfo=datetime.timezone.utc) if ts.tzinfo is None else ts
 
 
+def kimchi_head(path):
+    """None for a Claude transcript, else {"id", "parent" (the parent's path), "agent" (type, or None)}."""
+    entries = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for _ in range(2):
+                entries.append(json.loads(fh.readline()))
+    except (OSError, ValueError):
+        pass
+    head = entries[0] if entries else None
+    if not isinstance(head, dict) or head.get("type") != "session" or "version" not in head:
+        return None
+    mark = entries[1] if len(entries) > 1 and isinstance(entries[1], dict) else {}
+    sub = mark.get("customType") == "kimchi:subagent-session"
+    data = mark.get("data") if isinstance(mark.get("data"), dict) else {}
+    return {"id": head.get("id"), "parent": head.get("parentSession"),
+            "agent": (data.get("type") or "?") if sub else None}
+
+
+@functools.lru_cache(maxsize=None)
+def kimchi_children(path):
+    """{child session id: {"agentType", "description"}} for the subagents this Kimchi session started.
+    A fork also holds its parent's records, so those naming another parent session are left out."""
+    me = (kimchi_head(path) or {}).get("id")
+    out = collections.OrderedDict()
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                if "subagents:record" not in raw:
+                    continue
+                try:
+                    d = json.loads(raw)
+                except ValueError:
+                    continue
+                rec = d.get("data") if isinstance(d, dict) and d.get("customType") == "subagents:record" else None
+                if isinstance(rec, dict) and rec.get("sessionId") and rec.get("parentSessionId") in (None, me):
+                    out[rec["sessionId"]] = {"agentType": rec.get("type"), "description": rec.get("description")}
+    except OSError:
+        pass
+    return out
+
+
+def from_kimchi(d):
+    """One Kimchi entry in the shape of a Claude line, so the counting below exists once. An entry keeps its
+    id and timestamp when a session is forked; the pair is the response id."""
+    out = {"type": "other", "timestamp": d.get("timestamp")}
+    if d.get("type") == "compaction":
+        return dict(out, type="system", subtype="compact_boundary")
+    msg = d.get("message")
+    if d.get("type") != "message" or not isinstance(msg, dict) or msg.get("role") != "assistant":
+        return out
+    u = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+    content = msg.get("content") if isinstance(msg.get("content"), list) else []
+    if not content and not any(u.get(k) for k in ("input", "output", "cacheRead", "cacheWrite")):
+        return out  # a failed request: nothing was billed or answered
+    mid = "%s@%s" % (d.get("id"), d.get("timestamp"))
+    blocks = []
+    for n, b in enumerate(content):
+        if isinstance(b, dict) and b.get("type") == "toolCall":  # call ids may repeat between responses
+            b = {"type": "tool_use", "id": "%s#%d" % (mid, n), "name": b.get("name"), "input": b.get("arguments")}
+        blocks.append(b)
+    return dict(out, type="assistant", message={
+        "id": mid, "model": msg.get("model"), "content": blocks,
+        "stop_reason": msg.get("stopReason") if u.get("output") else None,
+        "usage": {"input_tokens": u.get("input"), "output_tokens": u.get("output"),
+                  "cache_read_input_tokens": u.get("cacheRead"), "cache_creation_input_tokens": u.get("cacheWrite")}})
+
+
 def analyze(path, prices, detail=None):
     """Stream one transcript; return a dict of stats. `detail` (a dict, --summary only) receives the
     per-response groups ("groups", each with its first timestamp "ts" and compaction segment "seg"),
@@ -102,6 +176,7 @@ def analyze(path, prices, detail=None):
     anon = 0
     seg = 0
     tool_info = {}
+    kimchi = kimchi_head(path) is not None
     with open(path, encoding="utf-8", errors="replace") as fh:
         for raw in fh:
             raw = raw.strip()
@@ -113,6 +188,8 @@ def analyze(path, prices, detail=None):
                 continue
             if not isinstance(d, dict):
                 continue
+            if kimchi:
+                d = from_kimchi(d)
             ts = parse_ts(d.get("timestamp"))
             if ts is not None:
                 if t_first is None or ts < t_first:
@@ -182,11 +259,11 @@ def analyze(path, prices, detail=None):
                 tool_info[tid] = (name, ts)
                 hist[name] += 1
                 inp = b.get("input") or {}
-                fp = inp.get("file_path") if isinstance(inp, dict) else None
-                if fp:
-                    if name == "Read":
+                fp = inp.get("path" if kimchi else "file_path") if isinstance(inp, dict) else None
+                if isinstance(fp, str) and fp:
+                    if name in ("Read", "read"):
                         read_files.add(fp)
-                    elif name in ("Edit", "Write"):
+                    elif name in ("Edit", "Write", "edit", "write"):
                         edit_files.add(fp)
 
     est_out = unfinal = 0
@@ -232,6 +309,12 @@ def analyze(path, prices, detail=None):
 
 
 def load_meta(jsonl):
+    head = kimchi_head(jsonl)
+    if head:
+        # The parent lies beside the child; its recorded path may be stale if the folder was moved.
+        parent = re.split(r"[\\/]", head["parent"] or "")[-1]
+        known = kimchi_children(os.path.join(os.path.dirname(jsonl), parent)) if parent else {}
+        return dict({"agentType": head["agent"]}, **known.get(head["id"], {}))
     mp = jsonl[:-len(".jsonl")] + ".meta.json"
     try:
         with open(mp, encoding="utf-8", errors="replace") as fh:
@@ -241,18 +324,40 @@ def load_meta(jsonl):
         return {}
 
 
-def resolve(arg):
+def default_host():
+    """Kimchi when this is the copy compose installed there (kimchi_hook.py lies beside it), else Claude."""
+    return "kimchi" if os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kimchi_hook.py")) \
+        else "claude"
+
+
+def transcripts_root(host):
+    """The folder that holds one folder of transcripts per project."""
+    if host == "kimchi":
+        installed = default_host() == "kimchi"  # <config>/delegate-kit/bin/bench.py
+        config = os.path.dirname(kit_dir()) if installed else config_dir("kimchi")
+        return os.path.join(config, "sessions")
+    return os.path.join(config_dir(), "projects")
+
+
+def resolve(arg, host="claude"):
     """-> list of (kind, jsonl_path); kind is 'main' or 'agent'."""
     p = arg
     if not os.path.exists(p):
-        root = os.path.join(config_dir(), "projects")
-        hits = glob.glob(os.path.join(root, "*", arg + ".jsonl"))
+        root = transcripts_root(host)
+        hits = glob.glob(os.path.join(root, "*", ("*_" if host == "kimchi" else "") + arg + ".jsonl"))
         hits += [h for h in glob.glob(os.path.join(root, "*", arg)) if os.path.isdir(h)]
         if not hits:
             sys.exit("bench: cannot find %r (not a path, and no session with that id under %s)" % (arg, root))
         p = hits[0]
     p = os.path.abspath(p)
     if os.path.isfile(p):
+        head = kimchi_head(p)
+        if head:
+            if head["agent"]:
+                return [("agent", p)]
+            base = glob.escape(os.path.dirname(p))
+            return [("main", p)] + [("agent", f) for sid in kimchi_children(p)
+                                    for f in glob.glob(os.path.join(base, "*_%s.jsonl" % glob.escape(sid)))]
         if os.path.basename(os.path.dirname(p)) == "subagents":
             return [("agent", p)]
         sdir = p[:-len(".jsonl")] if p.endswith(".jsonl") else p
@@ -461,10 +566,10 @@ def pctl(vals, q):
     return v[lo] + (v[hi] - v[lo]) * (k - lo)
 
 
-def summary_files(project, since_ts):
+def summary_files(project, since_ts, host="claude"):
     """[(kind, path)] for every main transcript and subagent transcript under the projects dir
     (one slug, or all). A file last written before --since cannot hold a newer record: skipped."""
-    root = os.path.join(config_dir(), "projects")
+    root = transcripts_root(host)
     if project:
         slugs = [project]
         if not os.path.isdir(os.path.join(root, project)):
@@ -478,6 +583,8 @@ def summary_files(project, since_ts):
         base = os.path.join(root, slug)
         found = [("main", f) for f in glob.glob(os.path.join(base, "*.jsonl"))]
         found += [("agent", f) for f in glob.glob(os.path.join(base, "*", "subagents", "*.jsonl"))]
+        if host == "kimchi":
+            found = [("agent" if (kimchi_head(f) or {}).get("agent") else "main", f) for _, f in found]
         for kind, f in sorted(found):
             try:
                 if floor is not None and os.path.getmtime(f) < floor:
@@ -685,14 +792,16 @@ def selftest():
 def main():
     if sys.argv[1:] == ["--selftest"]:
         sys.exit(selftest())
-    ap = argparse.ArgumentParser(description="Per-agent cost report from Claude Code transcripts.")
+    ap = argparse.ArgumentParser(description="Per-agent cost report from Claude Code or Kimchi transcripts.")
     ap.add_argument("path", metavar="PATH", nargs="?",
                     help="subagent .jsonl, session dir / main .jsonl, or sessionId (not used with --summary)")
     ap.add_argument("--summary", action="store_true",
                     help="aggregate every session under the projects dir (needs --since): totals per agent type "
                          "and main vs workers, forked/resumed copies de-duplicated")
     ap.add_argument("--since", metavar="YYYY-MM-DD", help="--summary: only requests/tool calls on or after this UTC date")
-    ap.add_argument("--project", metavar="SLUG", help="--summary: only this project directory under projects/")
+    ap.add_argument("--project", metavar="SLUG", help="--summary: only this project directory under projects/ (Kimchi: sessions/)")
+    ap.add_argument("--host", choices=("claude", "kimchi"), default=default_host(),
+                    help="whose transcript folder to search for a sessionId or --summary (default here: %(default)s)")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
     ap.add_argument("--plan", metavar="PLAN_JSON",
                     help="partition.json: add a per-cluster est-vs-actual table, agents grouped by their [Wn] tag")
@@ -728,7 +837,7 @@ def main():
             since_ts = datetime.datetime.strptime(args.since, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc)
         except ValueError:
             ap.error("bad --since %r (want YYYY-MM-DD)" % args.since)
-        sm = summarize(summary_files(args.project, since_ts), since_ts, prices)
+        sm = summarize(summary_files(args.project, since_ts, args.host), since_ts, prices)
         if args.json:
             sm["project"] = args.project
             sm["prices_per_mtok"] = {k: list(v) for k, v in prices.items()}
@@ -739,7 +848,7 @@ def main():
         return
 
     rows = []
-    for kind, f in resolve(args.path):
+    for kind, f in resolve(args.path, args.host):
         r = analyze(f, prices)
         meta = load_meta(f) if kind == "agent" else {}
         r["type"] = "main" if kind == "main" else (meta.get("agentType") or "?")

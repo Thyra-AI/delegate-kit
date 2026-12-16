@@ -74,6 +74,8 @@ RULES = (
     '6. Never change "Done when" unless the user asks. Never edit focus.request.md.'
 )
 
+COMMAND = "/delegate-kit:focus"  # as the user types it; kimchi_hook.py sets its own
+
 T_ARMED = '[FOCUS] Tracking is armed. Reply only: "Focus on. Send your task as one message." Then stop.'
 T_OFF = '[FOCUS] Tracking is OFF. Tracker archived. Ignore all earlier FOCUS rules. Reply only: "Focus off."'
 T_NORESUME = '[FOCUS] No saved task to resume. Reply only: "No focus task to resume."'
@@ -497,7 +499,7 @@ def _pause_or_off(proj, st, cfg):
     an = st.get("an") or {}
     first = re.sub(r"\s+", " ", st["requests"][0]["t"] if st.get("requests") else "").strip()[:80]
     return ('delegate-kit focus: unfinished task "%s" (%d/%d steps). '
-            "Type /delegate-kit:focus resume to continue it." % (first, an.get("x", 0), an.get("n", 0)))
+            "Type %s resume to continue it." % (first, an.get("x", 0), an.get("n", 0), COMMAND))
 
 
 # ------------------------------------------------------------------ entry: SessionStart
@@ -798,7 +800,7 @@ def _stop(payload):
         _log(proj, "gate_giveup", st, k_open=an.get("k_open"))
         _save(proj, st)
         return {"systemMessage": 'delegate-kit focus: model stopped with %d steps open. Say "continue" to push it, '
-                                 "or /delegate-kit:focus off." % an.get("k_open", 0)}
+                                 "or %s off." % (an.get("k_open", 0), COMMAND)}
     st["blocks"] = st.get("blocks", 0) + 1
     st["blocks_total"] = st.get("blocks_total", 0) + 1
     st["last_block"] = {"hash": st.get("md_hash"), "ticks": st.get("ticks"), "x": an.get("x", 0)}

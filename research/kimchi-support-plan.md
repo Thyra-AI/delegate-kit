@@ -108,7 +108,7 @@ Accept when: composed Claude output is byte-identical to before, and both hosts 
   Not tested on 1.43.3.
 - **Deliverables are opt-in.** On `origin/kimchi` every plan got an automatic split and new warnings. Here that
   happens only when a work unit declares `delivers`, or with `partition --deliverables`.
-- **Kimchi's `dk` has no `bench` and no `hook`.** Both read Claude data. W11 to W13 add them.
+- **Kimchi's `dk` had no `bench` and no `hook`.** Both read Claude data. Phase 3 added them.
 - **Kit directory.** `hooks/kitdir.py` holds the rule. The Kimchi launcher sets `DELEGATE_KIT_DIR`, so its scripts
   ignore `CLAUDE_CONFIG_DIR`. `git_guard.py` had an eighth copy of the
   rule, removed in W6.
@@ -168,6 +168,29 @@ Still open: Windows (the guard and the `powershell` tool), and Kimchi Studio's w
 | W12 | Size meter and session card, using usage data from extension events |
 | W13 | Kimchi transcript reader for `dk bench` |
 | W14 | Director mode: a launcher using `--tools` and `--append-system-prompt` |
+
+#### What Phase 3 settled
+
+- **One extension, rules in Python.** `session.js` forwards Kimchi's events to `hooks/kimchi_hook.py`, which calls the same
+  `card.py`, `meter.py` and `focus.py` as on Claude. If it fails, everything is allowed and the user is warned once.
+- **Thresholds fit the window.** Most Kimchi models have 1M tokens, some 262k. The meter scales down for small ones.
+- **Focus refuses calls only once the tracker has a filled plan,** as on Claude. Before that it only reminds.
+- **Focus ignores sessions without file tools** (the director launcher), which could not keep a tracker.
+- **`dk bench` detects the format per file.** Kimchi writes one entry per response with final usage, and keeps subagent
+  transcripts beside the parent's, named by its `subagents:record` entries. Kimchi's own cost fields are 0, so cost needs `--price`.
+- **Director launcher.** `--tools` is an allowlist, and it does not reach the subagents, which keep their own tools.
+
+Tested with the fake model on 1.63.0, and the bench on ten real transcripts. Two real-model runs followed (2026-12-16,
+macOS, headless, throwaway repo):
+
+- **Focus,** on `glm-5.3`: the session got the card, filled in the tracker, had an executer fix and commit, checked the
+  tests itself and closed every step with evidence.
+- **Director launcher,** on `kimi-k3.1-pro`: it only spawned agents, each on the right model. The bug-hunter found defects, a
+  second executer fixed them, and a second review was clean. Three of its seven spawns only updated `state.md`; the prompt
+  now asks for that only on material changes (not rerun since).
+
+Not tested: the meter and the stop and stale checks with a real model (neither run reached them), the interactive window,
+real compaction, Windows, and Kimchi Studio.
 
 ## Risks
 

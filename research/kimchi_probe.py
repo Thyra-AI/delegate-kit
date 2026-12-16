@@ -72,7 +72,7 @@ def text(content):
     return "".join(p.get("text", "") for p in content or [] if isinstance(p, dict))
 
 
-def make_handler(seen, scripts):
+def make_handler(seen, scripts, tokens):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -102,7 +102,8 @@ def make_handler(seen, scripts):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            usage = {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110}
+            used = tokens.get(name, 100)
+            usage = {"prompt_tokens": used, "completion_tokens": 10, "total_tokens": used + 10}
             for part in ({"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
                          {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage}):
                 chunk = {"id": "x", "object": "chat.completion.chunk", "created": 1, "model": req["model"], **part}
@@ -124,16 +125,19 @@ def find_kimchi():
     return None
 
 
-def run_kimchi(kimchi, scripts, write_agents, timeout=TIMEOUT, prompt="SCRIPT:MAIN", args=(), env=None):
+def run_kimchi(kimchi, scripts, write_agents, timeout=TIMEOUT, prompt="SCRIPT:MAIN", args=(), env=None,
+               tokens=None, inspect=None):
     """Run `kimchi -p <prompt>` once in a throwaway project against the fake model.
 
     Runs in yolo mode on purpose: in the other modes Kimchi asks a real model (on the user's account)
     whether a command is safe. So scripts may only hold commands that are harmless in an empty folder.
 
-    `write_agents(dir)` fills the project's agents folder. Returns (requests the model saw, bash calls
+    `kimchi` is the program, or a list that starts it. `write_agents(dir)` fills the project's agents folder.
+    `tokens` maps a script to the context size its replies report. `inspect(project_dir)` runs before the
+    project is deleted. Returns (requests the model saw, bash calls
     the extension saw, stderr, whether Kimchi had to be stopped at the timeout)."""
     seen = []
-    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(seen, scripts))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(seen, scripts, tokens or {}))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     timed_out = False
 
@@ -150,7 +154,7 @@ def run_kimchi(kimchi, scripts, write_agents, timeout=TIMEOUT, prompt="SCRIPT:MA
             encoding="utf-8")
         try:
             run = subprocess.run(
-                [kimchi, "-p", "--approve", "--no-auto-update", "--model", "mock/main",
+                [*([kimchi] if isinstance(kimchi, str) else kimchi), "-p", "--approve", "--no-auto-update", "--model", "mock/main",
                  *(args or ("--session-dir", str(Path(tmp) / "sessions"))), "--allow-tool", "bash(echo *)", prompt],
                 cwd=root, env={**os.environ, "KIMCHI_PERMISSIONS": "yolo", **(env or {})}, capture_output=True, text=True, encoding="utf-8", errors="replace",
                 stdin=subprocess.DEVNULL, timeout=timeout)
@@ -158,6 +162,8 @@ def run_kimchi(kimchi, scripts, write_agents, timeout=TIMEOUT, prompt="SCRIPT:MA
         except subprocess.TimeoutExpired:
             timed_out = True
             stderr = ""
+        if inspect:
+            inspect(root)
         calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
     server.shutdown()
     return seen, calls, stderr, timed_out

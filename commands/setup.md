@@ -122,15 +122,18 @@ tools and prose both. That's how you uninstall one.
 Kimchi has its own MCP servers, so choose the names again: from the fragments the user picked above, leave out any
 with a `detect_mcp` whose `mcp_present` is false in this list. Show the user the dry run's `would move` lines, if
 there are any: those are files of theirs that make way, kept in `delegate-kit/backup/` under the Kimchi folder.
-Then run the second command without `--dry-run`. It prints every path it wrote; it needs no other flags.
+Then run the second command without `--dry-run`. It prints every path it wrote. `--focus-auto` works as above;
+`--director-model` does not apply.
 
 ## 5. Report
 
 If you installed for Kimchi, tell the user: restart Kimchi; the fleet is the `subagents` skill plus
-`/delegate-kit-run <objective>`, and the main session is the director; `researcher` now replaces Kimchi's built-in
-Researcher; a git guard extension blocks pushes and destructive git in subagents; what was moved to the backup
+`/delegate-kit-run <objective>`, and the main session is the director; `/delegate-kit-focus <task>` tracks a long task;
+`sh <kimchi folder>/delegate-kit/bin/director` starts a session that can only direct; `researcher` now replaces Kimchi's built-in
+Researcher; one extension blocks pushes and destructive git in subagents, another adds the session card, size meter and focus
+tracking; what was moved to the backup
 folder; and the permission rule compose printed, which lets agents run `dk partition` without being stopped. Don't edit
-Kimchi's `permissions.json` unless the user asks for it. The size meter, focus, session card and `dk bench` are Claude Code only for now.
+Kimchi's `permissions.json` unless the user asks for it.
 
 For Claude Code, tell the user:
 
