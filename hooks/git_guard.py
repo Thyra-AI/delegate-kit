@@ -15,6 +15,8 @@ asks meter.py (same directory) for a main-agent nudge and, if there is one, emit
 pass-through `additionalContext` (no permission decision). The guard decision is computed and
 serialized FIRST; the meter runs inside try/except and can never change a deny or raise. Set
 `meter.main.enabled: false` in ~/.claude/delegate-kit/config.json to turn it off.
+Focus (focus.py, imported only when <project>/.delegate-kit/focus.json exists) is consulted after the guard
+verdict: a focus tick may deny (T-DENY reason) or add context to the same additionalContext as the meter.
 
     python git_guard.py --selftest      # exits non-zero on any mismatch
 """
@@ -765,6 +767,9 @@ def selftest():
     n, b = selftest_meter()
     total += n
     bad += b
+    n, b = selftest_focus()
+    total += n
+    bad += b
     print("git_guard selftest: %d cases, %d failed" % (total, bad))
     return 1 if bad else 0
 
@@ -851,6 +856,71 @@ def selftest_meter():
     return total, bad
 
 
+def selftest_focus():
+    """Focus wiring: no focus.json -> focus never imported; a stale tracker denies; a git deny still wins."""
+    global _load_focus, meter_nudge
+    import tempfile
+
+    real_loader, real_meter, bad, total = _load_focus, meter_nudge, 0, 0
+    here = os.path.dirname(os.path.abspath(__file__))
+    if not os.path.isfile(os.path.join(here, "focus.py")):
+        return 0, 0
+
+    def expect(ok, what):
+        nonlocal bad, total
+        total += 1
+        if not ok:
+            bad += 1
+            print("FAIL (focus): " + what)
+
+    def pl(proj, cmd, sid="fs"):
+        return {"session_id": sid, "cwd": proj, "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "tool_input": {"command": cmd}}
+
+    keep = {k: os.environ.get(k) for k in ("CLAUDE_CONFIG_DIR", "CLAUDE_PROJECT_DIR")}
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(tmp, "cfg")
+            os.environ.pop("CLAUDE_PROJECT_DIR", None)
+            proj = os.path.join(tmp, "proj")
+            os.makedirs(proj)
+            meter_nudge = lambda payload: None  # noqa: E731
+
+            def no_import():
+                raise AssertionError("focus imported without focus.json")
+
+            _load_focus = no_import
+            expect(handle(json.dumps(pl(proj, "ls"))) == "", "no focus.json: nothing, focus not imported")
+            _load_focus = real_loader
+            focus = real_loader()
+            focus.on_prompt({"session_id": "fs", "cwd": proj, "hook_event_name": "UserPromptSubmit",
+                             "prompt": "/delegate-kit:focus do the thing"})
+            with open(os.path.join(proj, ".delegate-kit", "focus.md"), "w", encoding="utf-8") as fh:
+                fh.write("# FOCUS\n## Done when\n- `ok` passes\n## Plan\n- [>] 1. do a\n"
+                         '- [ ] LAST. Check every "Done when" line; evidence = proof for each\n'
+                         "## Now\ndo a\n## Parked\n## Failures\n## Ask\n")
+            outs = [handle(json.dumps(pl(proj, "ls %d" % i))) for i in range(20)]
+            ctxs = [json.loads(o)["hookSpecificOutput"] for o in outs if o]
+            deny = [c for c in ctxs if c.get("permissionDecision") == "deny"]
+            expect(any("FOCUS" in c.get("additionalContext", "") for c in ctxs), "focus context reaches the model")
+            expect(bool(deny) and deny[0]["hookEventName"] == "PreToolUse"
+                   and deny[0]["permissionDecisionReason"].startswith("FOCUS: command not run."),
+                   "stale tracker: focus deny with its reason")
+            expect(handle(json.dumps(dict(pl(proj, "git push"), agent_id="a1"))) == _old_deny_bytes(PUSH_MESSAGE),
+                   "git deny wins over focus")
+            expect(handle(json.dumps(dict(pl(proj, "ls"), agent_id="a1"))) == "", "subagent: no focus")
+            _load_focus = lambda: (_ for _ in ()).throw(ImportError("boom"))  # noqa: E731
+            expect(handle(json.dumps(pl(proj, "ls"))) == "", "focus import failure: pass-through")
+    finally:
+        _load_focus, meter_nudge = real_loader, real_meter
+        for k, v in keep.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return total, bad
+
+
 def _real_meter_roundtrip():
     import tempfile
 
@@ -902,10 +972,10 @@ def nudge_output(text):
     ) + "\n"
 
 
-def _load_meter():
-    """Import meter.py from this file's directory (lazy: only a main-session pass-through gets here).
+def _load_py(modname, filename):
+    """Import a sibling .py from this file's directory by path.
 
-    Compiling meter.py costs ~10 ms per call, so its bytecode is cached under <config>/delegate-kit/pyc
+    Compiling costs ~10 ms per call, so bytecode is cached under <config>/delegate-kit/pyc
     (sys.pycache_prefix, even when PYTHONDONTWRITEBYTECODE is set) instead of beside the plugin files.
     """
     import importlib.util
@@ -916,13 +986,23 @@ def _load_meter():
         sys.pycache_prefix = os.path.join(cfg, "delegate-kit", "pyc")
         sys.dont_write_bytecode = False
         spec = importlib.util.spec_from_file_location(
-            "delegate_kit_meter", os.path.join(os.path.dirname(os.path.abspath(__file__)), "meter.py")
+            modname, os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
         )
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         return mod
     finally:
         sys.pycache_prefix, sys.dont_write_bytecode = old
+
+
+def _load_meter():
+    """Import meter.py (lazy: only a main-session pass-through gets here)."""
+    return _load_py("delegate_kit_meter", "meter.py")
+
+
+def _load_focus():
+    """Import focus.py (lazy: only when <project>/.delegate-kit/focus.json exists)."""
+    return _load_py("delegate_kit_focus", "focus.py")
 
 
 def meter_nudge(payload):
@@ -933,8 +1013,23 @@ def meter_nudge(payload):
         return None
 
 
+def focus_tick(payload):
+    """-> {"context": str} | {"deny": str} | None. One stat on the fast path (no focus.json: nothing is
+    imported). Never raises."""
+    try:
+        proj = os.environ.get("CLAUDE_PROJECT_DIR", "").strip() or (payload.get("cwd") or "")
+        if not proj or not os.path.isfile(os.path.join(proj, ".delegate-kit", "focus.json")):
+            return None
+        r = _load_focus().on_tick(payload, "pre")
+        return r if isinstance(r, dict) else None
+    except Exception:
+        return None
+
+
 def handle(raw):
-    """Hook stdin text -> stdout text ('' = no decision). The deny is decided and serialized first."""
+    """Hook stdin text -> stdout text ('' = no decision). The git deny is decided and serialized first;
+    then a focus deny (which skips the meter, so no crossed meter level is spent on an undelivered nudge);
+    then focus context + meter nudge as one additionalContext."""
     try:
         payload = json.loads(raw) if raw.strip() else None
         reason = evaluate(payload)
@@ -943,10 +1038,15 @@ def handle(raw):
     except Exception:
         return ""  # on error: no decision (pass-through)
     if not isinstance(payload, dict) or payload.get("agent_id"):
-        return ""  # subagent (or unknown): the meter is never consulted
+        return ""  # subagent (or unknown): neither focus nor the meter is consulted
     try:
+        f = focus_tick(payload)
+        if f and isinstance(f.get("deny"), str) and f["deny"]:
+            return deny_output(f["deny"])
+        ftext = f.get("context") if f else None
         text = meter_nudge(payload)
-        return nudge_output(text) if isinstance(text, str) and text else ""
+        parts = [t for t in (ftext, text) if isinstance(t, str) and t]
+        return nudge_output("\n\n".join(parts)) if parts else ""
     except Exception:
         return ""
 

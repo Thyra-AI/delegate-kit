@@ -79,14 +79,27 @@ releases, so this is the user's call. If `~/.claude/agents/.delegate-kit-stamp.j
 `director_model` and list that one first as the current choice; otherwise list `fable` first.
 This pin is also what director mode (`/delegate-kit:director on`) runs the whole session on.
 
+The same call carries a third, single-select question: **do you run open-weight or non-Claude models in
+Claude Code?** (for example through a proxy or `ANTHROPIC_BASE_URL`). It sets `focus.auto`, the switch for
+`delegate-kit:focus`, a hook-enforced task tracker that keeps weak models on the user's request:
+
+- `open` (recommended if yes): tracking starts by itself, but only when the session's model is not a Claude
+  model (or the model is unknown and `ANTHROPIC_BASE_URL` points at a non-Anthropic host);
+- `off` (recommended if no): nothing happens until the user types `/delegate-kit:focus <task>`;
+- `always`: every session starts a tracker on its first prompt, whatever the model.
+
+If `~/.claude/delegate-kit/config.json` exists, read its `focus.auto` and list that one first as the current
+choice; otherwise list `off` first. Whatever they pick, `/delegate-kit:focus` stays available by hand.
+
 ## 4. Compose
 
 ```
-<py> "${CLAUDE_PLUGIN_ROOT}/bin/compose.py" --enable <comma,separated,names> --director-model <fable|opus>
+<py> "${CLAUDE_PLUGIN_ROOT}/bin/compose.py" --enable <comma,separated,names> --director-model <fable|opus> --focus-auto <off|open|always>
 ```
 
 Pass `--enable ""` for none. `--director-model` is sticky: left off, the previous compose's
-choice is kept (fable on a first install). Add `--dry-run` first if the user wants to see what changes
+choice is kept (fable on a first install). `--focus-auto` is sticky the same way and touches only the
+`focus.auto` key of `~/.claude/delegate-kit/config.json` (created if absent; every other key is left alone). Add `--dry-run` first if the user wants to see what changes
 before it lands. Existing files in `~/.claude/agents` are backed up to
 `~/.claude/agents/.delegate-kit-backup` before being overwritten.
 
@@ -106,6 +119,10 @@ Tell the user:
   `dk` launcher, in `~/.claude/delegate-kit/bin/` (under `$CLAUDE_CONFIG_DIR` if that is set).
   Compose prints the launcher path; repeat it to the user. Agents call it as
   `sh ~/.claude/delegate-kit/bin/dk partition ...`;
+- the focus setting: what `focus.auto` is now (`off`, `open` or `always`), that `/delegate-kit:focus <task>`
+  works either way, and that the other `focus.*` keys (stale limits, stop gate, ...) live in
+  `~/.claude/delegate-kit/config.json`. A Stop hook was added with the plugin; it does nothing unless a
+  tracker is active;
 - that **a new session is required** — agent definitions load at session start, so the
   current session still has the old ones;
 - **how to use the `director`** — it is not spawned like the others, it's the agent you talk to.

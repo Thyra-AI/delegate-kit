@@ -32,6 +32,16 @@
         ]
       }
     ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "D=\"$CLAUDE_CONFIG_DIR\"; [ -n \"$D\" ] || D=\"$HOME/.claude\"; [ -f \"$D/delegate-kit/bin/dk\" ] || exit 0; sh \"$D/delegate-kit/bin/dk\" hook focus stop 2>/dev/null || exit 0"
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "Agent|Task",

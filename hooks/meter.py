@@ -246,7 +246,7 @@ def k(n):
     return "~%dk" % round(n / 1000.0)
 
 
-def main_text(level, ctx, cfg):
+def main_text(level, ctx, cfg, summary_at=".delegate-kit/"):
     if level == "delegate":
         return ("delegate-kit context meter: this session's context is %s tokens. Every tool call you make "
                 "re-reads that context, which costs 2-3x what a worker agent's call costs. Delegate any chunk "
@@ -254,12 +254,12 @@ def main_text(level, ctx, cfg):
                 % k(ctx))
     if level == "compact":
         return ("delegate-kit context meter: this session's context is %s tokens (compact threshold %s). "
-                "Write a short state summary under .delegate-kit/ (done, in progress, next steps, key file "
+                "Write a short state summary under %s (done, in progress, next steps, key file "
                 "paths), then offer the user /compact or a fresh session."
-                % (k(ctx), k(cfg["compact_at"])))
+                % (k(ctx), k(cfg["compact_at"]), summary_at))
     return ("delegate-kit context meter: this session's context is %s tokens, still above the compact "
-            "threshold. Keep the state summary under .delegate-kit/ current and ask the user to /compact or "
-            "start a fresh session." % k(ctx))
+            "threshold. Keep the state summary under %s current and ask the user to /compact or "
+            "start a fresh session." % (k(ctx), summary_at))
 
 
 def executer_text(level, ctx, calls, cfg):
@@ -302,6 +302,33 @@ def _main_decide(st, ctx, cfg):
     return None
 
 
+def _focus(payload, need_json=True):
+    """The focus module, or None. need_json: skip the import unless <project>/.delegate-kit/focus.json exists."""
+    try:
+        proj = os.environ.get("CLAUDE_PROJECT_DIR", "").strip() or (payload.get("cwd") or "")
+        if need_json and not (proj and os.path.isfile(os.path.join(proj, ".delegate-kit", "focus.json"))):
+            return None
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import focus
+        return focus
+    except Exception:
+        return None
+
+
+def _summary_at(payload):
+    """Where the 300k nudge tells the model to keep its state summary: the focus tracker when one is active."""
+    try:
+        fm = _focus(payload)
+        proj = os.environ.get("CLAUDE_PROJECT_DIR", "").strip() or (payload.get("cwd") or "")
+        if fm and fm.is_active(proj):
+            return ".delegate-kit/focus.md"
+    except Exception:
+        pass
+    return ".delegate-kit/"
+
+
 MAIN_NUDGE_EVENTS = ("UserPromptSubmit", "PostToolUse", "PreToolUse")
 
 
@@ -332,7 +359,7 @@ def main_nudge(payload):
         if ctx:
             level = _main_decide(st, ctx, cfg)
             if level:
-                text = main_text(level, ctx, cfg)
+                text = main_text(level, ctx, cfg, _summary_at(payload))
         save_state(key, st)
         if level:
             log_event(payload, "main", level, ctx, st.get("calls", 0))
@@ -638,7 +665,21 @@ def run(payload, role, gate=False, do_cleanup=False):
             return hook_output("PostToolUse", text) if text else None
         return None
     if role == "main":
+        ftext = None
+        if not payload.get("agent_id"):
+            try:
+                if event == "UserPromptSubmit":
+                    fm = _focus(payload, need_json=False)
+                    ftext = fm.on_prompt(payload) if fm else None
+                elif event == "PostToolUse" and payload.get("tool_name") in ("Agent", "Task"):
+                    fm = _focus(payload)
+                    r = fm.on_tick(payload, "post") if fm else None
+                    ftext = r.get("context") if isinstance(r, dict) else None
+            except Exception:
+                ftext = None
         text = main_nudge(payload)
+        if ftext:
+            text = ftext + "\n\n" + text if text else ftext
         if text and event in ("UserPromptSubmit", "PostToolUse", "PreToolUse", "SessionStart"):
             return hook_output(event, text)
     return None

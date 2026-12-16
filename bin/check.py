@@ -29,7 +29,8 @@ Two properties matter enough to guard:
 5. **The executer size budget is wired.** The composed executer has `maxTurns: 150` and a one-line
    `hooks:` mapping with PreToolUse/PostToolUse/Stop commands whose interpreter and meter.py exist.
 
-6. **The self-tests pass.** `bin/partition.py --selftest`, `bin/bench.py --selftest` and `hooks/meter.py --selftest` pass.
+6. **The self-tests pass.** `bin/partition.py --selftest`, `bin/bench.py --selftest`, `hooks/meter.py --selftest`,
+   `hooks/card.py --selftest` and `hooks/focus.py --selftest` pass.
 
 7. **The git guard is wired.** `hooks/git_guard.py --selftest` passes, and
    `hooks/hooks.json` parses and points at a `hooks/git_guard.py` that exists.
@@ -44,6 +45,13 @@ Two properties matter enough to guard:
    installed launcher is stale (a launcher that exits 2, as an older `dk` without `hook` does: a
    UserPromptSubmit hook exiting 2 would erase the user's prompt). With CLAUDE_CONFIG_DIR unset, the
    launcher's `hook` branch puts state next to the launcher, not under the user's home.
+
+10. **Focus is wired.** `hooks/hooks.json` has exactly one Stop entry, which runs `dk hook focus stop`
+   through the launcher and is fail-open; the launcher allowlist is `card|meter|focus`; compose
+   installs a byte-equal `focus.py`; the Stop command is a silent no-op on a home without
+   `focus.json`, and (end to end through the launcher) a started tracker with open steps blocks the
+   stop; `--focus-auto off|open|always` merges only `focus.auto` into config.json and is sticky (no
+   flag keeps it); no `skills/*/SKILL.md` contains a dollar sign (the harness mangles `$` in skill text).
 
 9. **The director model is the user's pick, and it sticks.** A plain compose pins the director to
    `fable`; `--director-model opus` pins it to `opus`; a later compose into the same directory with
@@ -288,6 +296,19 @@ def check_card_and_main_hooks():
             failures.append("hooks.json %s command contains `${`: %s" % (ev, cmd))
         if re.search(r"\bexec\b", cmd) or not cmd.rstrip().endswith("|| exit 0"):
             failures.append("hooks.json %s command is not fail-open (no `exec`, must end in `|| exit 0`): %s" % (ev, cmd))
+    stop = hook_commands("Stop")
+    if len(stop) != 1:
+        failures.append("hooks.json Stop has %d entries, expected exactly 1 (the focus gate)" % len(stop))
+    else:
+        matcher, cmd = stop[0]
+        if matcher is not None:
+            failures.append("hooks.json Stop should have no matcher, got %r" % matcher)
+        if "hook focus stop" not in cmd or "delegate-kit/bin/dk" not in cmd:
+            failures.append("hooks.json Stop should run `dk hook focus stop`: %s" % cmd)
+        if "python" in cmd or "${" in cmd:
+            failures.append("hooks.json Stop must route through the dk launcher (no python, no `${`): %s" % cmd)
+        if re.search(r"\bexec\b", cmd) or not cmd.rstrip().endswith("|| exit 0"):
+            failures.append("hooks.json Stop command is not fail-open (no `exec`, must end in `|| exit 0`): %s" % cmd)
     pre = hook_commands("PreToolUse")
     if [m for m, _ in pre] != ["Bash|PowerShell"] or "hooks/git_guard.py" not in pre[0][1]:
         failures.append("hooks.json PreToolUse should be exactly the Bash|PowerShell git_guard entry")
@@ -300,7 +321,7 @@ def check_hook_launcher(home, dk):
     sh = shutil.which("sh")
     if not sh:
         return  # check_install already recorded the skip
-    cmds = {ev: hook_commands(ev) for ev in ("SessionStart", "UserPromptSubmit", "PostToolUse")}
+    cmds = {ev: hook_commands(ev) for ev in ("SessionStart", "UserPromptSubmit", "PostToolUse", "Stop")}
     if not all(cmds.values()):
         return  # already reported
     card_cmd, meter_cmd = cmds["SessionStart"][0][1], cmds["UserPromptSubmit"][0][1]
@@ -322,6 +343,7 @@ def check_hook_launcher(home, dk):
     if r.returncode != 0 or r.stdout.strip():
         failures.append("hooks.json UserPromptSubmit command should be a silent no-op without a transcript (rc %d): %s"
                         % (r.returncode, (r.stdout + r.stderr).strip()[:300]))
+    check_focus_stop(home, cmds, env, run)
     with tempfile.TemporaryDirectory() as stale:  # a stale launcher (older dk, no `hook`) exits 2: still exit 0
         fake = Path(stale) / "delegate-kit" / "bin" / "dk"
         fake.parent.mkdir(parents=True)
@@ -348,11 +370,91 @@ def check_hook_launcher(home, dk):
             if r.returncode != 0:
                 failures.append("dk hook %s must exit 0 (rc %d)" % (junk, r.returncode))
     with tempfile.TemporaryDirectory() as empty:  # setup never ran: fail-open, no output, exit 0
-        for cmd in (card_cmd, meter_cmd):
+        for cmd in (card_cmd, meter_cmd, cmds["Stop"][0][1]):
             r = run(cmd, dict(os.environ, CLAUDE_CONFIG_DIR=empty), payload)
             if r.returncode != 0 or r.stdout or r.stderr:
                 failures.append("hook command is not a silent no-op before setup (rc %d): %s"
                                 % (r.returncode, (r.stdout + r.stderr).strip()[:300]))
+
+
+FOCUS_MD = ("# FOCUS\n## Done when\n- `ok` passes\n## Plan\n- [>] 1. do a\n"
+            '- [ ] LAST. Check every "Done when" line; evidence = proof for each\n'
+            "## Now\ndo a\n## Parked\n## Failures\n## Ask\n")
+
+
+def check_focus_stop(home, cmds, env, run):
+    """The exact hooks.json Stop command, end to end against the throwaway home: silent without
+    focus.json, blocks while a started tracker has open steps."""
+    stop_cmd, meter_cmd = cmds["Stop"][0][1], cmds["UserPromptSubmit"][0][1]
+    with tempfile.TemporaryDirectory() as proj:
+        env = dict(env, CLAUDE_PROJECT_DIR=proj)
+        stop_payload = json.dumps({"hook_event_name": "Stop", "session_id": "fchk", "cwd": proj})
+        r = run(stop_cmd, env, stop_payload)
+        if r.returncode != 0 or r.stdout.strip() or r.stderr.strip():
+            failures.append("hooks.json Stop command should be a silent no-op without focus.json (rc %d): %s"
+                            % (r.returncode, (r.stdout + r.stderr).strip()[:300]))
+        prompt = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "fchk", "cwd": proj,
+                             "prompt": "/delegate-kit:focus check the wiring"})
+        r = run(meter_cmd, env, prompt)
+        try:
+            ctx = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+        except (ValueError, KeyError, TypeError):
+            ctx = ""
+        if r.returncode != 0 or "[FOCUS]" not in ctx or "check the wiring" not in ctx:
+            failures.append("meter UserPromptSubmit command did not start focus for /delegate-kit:focus (rc %d): %s"
+                            % (r.returncode, (r.stdout + r.stderr).strip()[:300]))
+            return
+        (Path(proj) / ".delegate-kit" / "focus.md").write_text(FOCUS_MD, encoding="utf-8")
+        r = run(stop_cmd, env, stop_payload)
+        try:
+            ok = json.loads(r.stdout)["decision"] == "block"
+        except (ValueError, KeyError, TypeError):
+            ok = False
+        if r.returncode != 0 or not ok:
+            failures.append("hooks.json Stop command should block while focus steps are open (rc %d): %s"
+                            % (r.returncode, (r.stdout + r.stderr).strip()[:300]))
+        r = run(stop_cmd, env, json.dumps({"hook_event_name": "Stop", "session_id": "other", "cwd": proj}))
+        if r.returncode != 0 or r.stdout.strip():
+            failures.append("hooks.json Stop command must not block a session that does not own the tracker")
+
+
+def check_focus_auto():
+    """--focus-auto merges only focus.auto into config.json and is sticky."""
+    compose = [sys.executable, str(ROOT / "bin" / "compose.py")]
+    with tempfile.TemporaryDirectory() as home:
+        cfg = Path(home) / "delegate-kit" / "config.json"
+
+        def go(*extra):
+            return subprocess.run(compose + ["--home", home, "--enable", ""] + list(extra),
+                                  capture_output=True, text=True)
+
+        def auto():
+            try:
+                return json.loads(cfg.read_text(encoding="utf-8")).get("focus", {}).get("auto")
+            except (OSError, ValueError, AttributeError):
+                return "<unreadable>"
+
+        r = go()
+        if r.returncode != 0 or auto() != "off":
+            failures.append("a plain compose should leave focus.auto at the default 'off', got %r" % auto())
+            return
+        cfg.write_text('{"meter": {"main": {"enabled": false}}, "focus": {"stale_warn": 3}}', encoding="utf-8")
+        r = go("--focus-auto", "open")
+        doc = json.loads(cfg.read_text(encoding="utf-8")) if cfg.is_file() else {}
+        if r.returncode != 0 or doc != {"meter": {"main": {"enabled": False}}, "focus": {"stale_warn": 3, "auto": "open"}}:
+            failures.append("--focus-auto open must merge only focus.auto: %s %s" % (r.stderr.strip()[:200], doc))
+        r = go()
+        if r.returncode != 0 or auto() != "open":
+            failures.append("--focus-auto is not sticky: a compose without the flag changed focus.auto to %r" % auto())
+        r = go("--focus-auto", "always")
+        if r.returncode != 0 or auto() != "always":
+            failures.append("--focus-auto always did not take effect (got %r)" % auto())
+        if go("--focus-auto", "sometimes").returncode == 0:
+            failures.append("compose accepted --focus-auto sometimes")
+        cfg.unlink()
+        r = go("--focus-auto", "open")
+        if r.returncode != 0 or auto() != "open":
+            failures.append("--focus-auto should create config.json when absent (got %r)" % auto())
 
 
 def check_install():
@@ -377,7 +479,7 @@ def check_install():
         if (dest / "meter_selftest.py").exists():
             failures.append("compose installed meter_selftest.py (dev/CI only; runtime gets meter.py alone)")
         exec_cmds = check_executer_budget(Path(home))
-        for name in ("card.py", "card.md"):
+        for name in ("card.py", "card.md", "focus.py"):
             src, got = ROOT / "hooks" / name, dest / name
             if not got.is_file():
                 failures.append("compose did not install %s" % name)
@@ -405,6 +507,8 @@ def check_install():
         if not sh:
             skipped.append("`sh` not on PATH: the dk launcher, hook launcher and executer fail-open run checks did not run")
             return
+        if "card|meter|focus" not in dk.read_text(encoding="utf-8"):
+            failures.append("dk launcher's hook allowlist should be card|meter|focus")
         check_executer_fail_open(exec_cmds, sh)
         r = subprocess.run([sh, dk.as_posix(), "partition", "--help"],
                            capture_output=True, text=True)
@@ -451,6 +555,16 @@ def check_scripts_and_guard():
         r = run_py(card, "--selftest")
         if r.returncode != 0:
             failures.append("card.py --selftest failed:" + chr(10) + "%s" % (r.stdout + r.stderr).strip())
+    focus = ROOT / "hooks" / "focus.py"
+    if not focus.is_file():
+        failures.append("hooks/focus.py is missing")
+    else:
+        r = run_py(focus, "--selftest")
+        if r.returncode != 0:
+            failures.append("focus.py --selftest failed:" + chr(10) + "%s" % (r.stdout + r.stderr).strip())
+    for skill in sorted((ROOT / "skills").glob("*/SKILL.md")):
+        if "$" in skill.read_text(encoding="utf-8"):
+            failures.append("%s contains a dollar sign (the harness mangles `$` in skill text)" % skill.relative_to(ROOT))
     manifest = ROOT / "hooks" / "hooks.json"
     try:
         text = manifest.read_text(encoding="utf-8")
@@ -722,6 +836,7 @@ def main():
 
     check_serena_fragment()
     check_director_model()
+    check_focus_auto()
     check_install()
     check_scripts_and_guard()
     check_bench_summary()
@@ -741,7 +856,7 @@ def main():
             return 1
         print("WARNING: passing with skipped checks (--allow-skip); this is NOT a full pass")
     print("ok: composition is deterministic; every agent has a real tools: grant; "
-          "partition tooling installs and runs; git guard wired; card and main-meter hooks wired; director model selectable and sticky")
+          "partition tooling installs and runs; git guard wired; card and main-meter hooks wired; director model selectable and sticky; focus wired (Stop gate, launcher, --focus-auto sticky)")
     return 0
 
 

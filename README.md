@@ -485,6 +485,91 @@ than silently dropping your whole grant.
   catches it before you install.
 - **Add your own agents** alongside these and reference them from your own copy of the skill.
 
+## Focus — keep a weak model on the task
+
+**The problem.** Open-weight and other weaker models in Claude Code drift: they chase side work, forget the
+request after a compaction, and stop with the job half done. `delegate-kit:focus` is a task tracker the
+hooks enforce, so the model does not have to remember anything. It is off until you ask for it (or turn on
+`focus.auto`).
+
+**Two files per project**, under `.delegate-kit/`:
+
+- `focus.md` is the model's. A short fixed layout: `Done when` (lines a command or file can prove), `Plan`
+  (steps, exactly one marked `[>]`, the last one is always `LAST.`), `Now`, `Parked`, `Failures`, `Ask`. A
+  finished step is `[x]` with `evidence:`. The hook validates the layout and keeps the last good copy.
+- `focus.request.md` is yours. The hook writes every message you send there word for word and re-renders
+  it on every prompt (so tampering heals); the model can read it, not change it. `focus.json` (state and
+  counters), `focus.log` (events) and `focus-archive/` (last 10 finished or replaced trackers) sit beside them.
+
+**Commands** (typed by you):
+
+| Command | Does |
+|---|---|
+| `/delegate-kit:focus <task>` | Archive any old tracker, start a new one; your text is REQUEST 1 |
+| `/delegate-kit:focus` | Arm tracking; your next message becomes REQUEST 1 |
+| `/delegate-kit:focus resume` | Continue the latest unfinished tracker, even from an earlier session |
+| `/delegate-kit:focus off` | Archive and switch tracking off |
+
+(`/focus ...` works too.) Later plain messages are appended as REQUEST 2, 3, ... and shown to the model in
+full, newest last. Other slash commands, such as `/compact`, are not recorded.
+
+**What the hooks do.** Nothing here is a new process except the Stop hook; the rest runs inside the card,
+meter and git guard hooks you already have:
+
+- *Every prompt* (meter): saves your words, shows the model the request and the tracker, repeats the six
+  rules. *After `/compact`* (card): the same, with the whole file, ahead of the card text. A new session on
+  a project with an unfinished tracker is paused and you get a one-line notice with the resume command.
+- *Every `Bash`/`PowerShell` call and `Agent` launch* counts as a tick. Every 5 ticks the model gets a
+  one-line reminder of the request and its current step. After 8 ticks without a change to `focus.md` it is
+  told to update the file; after 16 the next command is refused with the reason (at most 3 refusals in a
+  row, then it is let through until your next message). A command that mentions `focus.md` is never refused.
+- *Stop* (`dk hook focus stop`): while steps are open the stop is refused and the model is told what is
+  left. It is let go after 2 refusals without progress (and 10 per user message), or if it wrote a new
+  question under `Ask` (that is how it asks you something). You then see a note: say "continue", or turn
+  focus off. A tracker the model never filled in (a plain question) is never blocked.
+- Only the session that owns the tracker is affected. Subagents and the director are never touched, a second
+  live session never takes the tracker over unasked, and every hook fails open.
+
+**`focus.auto`** (set at `/delegate-kit:setup`, or `compose.py --focus-auto off|open|always`): `off` is manual
+only; `open` starts a tracker on the first prompt when the session's model is not Claude (judged from the
+model id Claude Code reports, then `ANTHROPIC_MODEL`, then a non-Anthropic `ANTHROPIC_BASE_URL` host);
+`always` starts one in every session. A tracker for a plain question is cheap: the stop gate and the
+refusals only engage once the model has filled in a plan.
+
+**Config** (`focus.*` in `~/.claude/delegate-kit/config.json`; a bad value falls back to its default):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `focus.enabled` | `true` | master switch |
+| `focus.auto` | `"off"` | `off`, `open` or `always` |
+| `focus.anchor_every` | `5` | ticks between one-line reminders |
+| `focus.stale_warn` | `8` | ticks without a file change before the "update it" note (repeats every 4) |
+| `focus.stale_deny` | `16` | ticks before a command is refused (`0` = never refuse) |
+| `focus.stop_gate` | `true` | refuse to stop while steps are open |
+| `focus.stop_max_blocks` | `2` | refused stops without progress before giving up |
+| `focus.max_chars` | `4000` | size limit for `focus.md` |
+| `focus.request_chars` | `1500` | how much of REQUEST 1 is injected (the full text stays in `focus.request.md`) |
+| `focus.takeover_minutes` | `30` | a tracker whose owner was seen more recently is not taken over |
+
+**Known risks** (documented, not solved):
+
+- Ticks come only from `Bash`/`PowerShell` and `Agent` calls, so a model that only edits files can drift
+  without a nudge.
+- Evidence can be fake: the hook checks that an `evidence:` line exists, not that it is true.
+- A weak model can follow the ceremony without the substance (a tidy file and the wrong work).
+- Parallel tool calls race the counters; counts are approximate by design.
+- A model too weak to follow the file layout will trip the validator over and over; the give-up limits keep
+  that from becoming a loop, at the price of the tracker doing nothing for that run.
+- REQUEST 1 stays the anchor until you start a new task; later messages are shown beside it, not in place of it.
+
+**Measuring it.** `.delegate-kit/focus.log` is one JSON object per line. Events: `start`, `prompt`,
+`tick_anchor`, `stale`, `deny`, `deny_giveup`, `invalid`, `block`, `gate_giveup`, `complete`, `compact`,
+`restore`. Compare `block` and `deny` against `complete` and `gate_giveup` over a few sessions: a model that
+finishes with few blocks is being helped; one that mostly ends in `gate_giveup` needs a stronger model, not
+a stricter tracker. The log rotates to `focus.log.1` at about 512 KB.
+
+Its tests: `python hooks/focus.py --selftest`.
+
 ## What this plugin runs and changes
 
 Nothing here is hidden. This is everything delegate-kit executes or writes on your machine.
@@ -501,7 +586,7 @@ before. It is regex lexing in stdlib Python — a guardrail against habitual com
 Its tests: `python hooks/git_guard.py --selftest`.
 
 **The card and the main context meter (`hooks/card.py`, `hooks/meter.py`).** Three more hooks run in your
-own session, all through the `dk hook` launcher that `/delegate-kit:setup` installs (they do nothing until
+own session (a fourth, the focus `Stop` hook, is described below), all through the `dk hook` launcher that `/delegate-kit:setup` installs (they do nothing until
 you have run setup, and they fail open: an error prints nothing and never blocks a tool call). **After
 upgrading the plugin, rerun `/delegate-kit:setup`**; until then the new hooks are silent no-ops.
 
@@ -528,10 +613,29 @@ upgrading the plugin, rerun `/delegate-kit:setup`**; until then the new hooks ar
 
 Their tests: `python hooks/card.py --selftest`, `python hooks/meter.py --selftest`.
 
+**Focus (`hooks/focus.py`, see [Focus](#focus--keep-a-weak-model-on-the-task)).** One new hook entry and three
+new in-process duties:
+
+- A `Stop` hook, `dk hook focus stop`, through the same launcher (silent no-op before setup, fails open). With no
+  tracker active it prints nothing.
+- `card.py` calls focus on `SessionStart` (the compaction re-inject and the paused-task notice, and the
+  model id for `focus.auto`), `meter.py` on `UserPromptSubmit` (your words, the tracker, the commands) and after an
+  `Agent`/`Task` launch (a tick), and the git guard on `Bash`/`PowerShell` (a tick, which may refuse the command
+  with a reason or add a note). The git guard decision is still computed and written first, and
+  the guard imports focus only when `<project>/.delegate-kit/focus.json` exists, so without a tracker its
+  hot path gains one file-existence check. The meter's 300k note names `.delegate-kit/focus.md` instead of
+  `.delegate-kit/` while a tracker is active.
+- Files written in your project: `.delegate-kit/focus.md`, `focus.json`, `focus.request.md`, `focus.log`,
+  `focus-archive/` (only after you start a tracker, or with `focus.auto` on). Writes are atomic and failures
+  are swallowed.
+- Cost: the `Stop` hook is one `sh` plus one `python -S` per stop (the same order as the prompt hooks above);
+  the prompt hook now also loads `focus.py` (a few ms, not separately measured). No network, no telemetry.
+
 **`/delegate-kit:setup`** runs `bin/compose.py`, which writes the composed agent definitions to
 `~/.claude/agents/` (backing up anything it overwrites to `~/.claude/agents/.delegate-kit-backup`)
-and copies `partition.py`, `bench.py`, `squash.py`, the hook scripts (`meter.py`, `card.py`, `card.md`) and a `dk` launcher to
-`~/.claude/delegate-kit/bin/`. Both move under `$CLAUDE_CONFIG_DIR` if you set it.
+and copies `partition.py`, `bench.py`, `squash.py`, the hook scripts (`meter.py`, `card.py`, `card.md`, `focus.py`) and a `dk` launcher to
+`~/.claude/delegate-kit/bin/`. Both move under `$CLAUDE_CONFIG_DIR` if you set it. It also writes
+`~/.claude/delegate-kit/config.json` once if absent, and `--focus-auto` merges only the `focus.auto` key into it.
 
 **`/delegate-kit:director on|off`** edits one key, `agent`, in the project's
 `.claude/settings.local.json` (merged, never overwritten; refuses to touch a file it cannot parse
@@ -585,19 +689,22 @@ delegate-kit/
 │   ├── bench.py             # per-agent tool calls, peak context, cost from your transcripts
 │   └── squash.py            # folds [Wn]-tagged commits into one per tag
 ├── hooks/
-│   ├── hooks.json           # git guard (PreToolUse/Bash|PowerShell), card (SessionStart), main meter (UserPromptSubmit, PostToolUse Agent|Task)
-│   ├── git_guard.py         # denies destructive git for subagents; in-process main meter (--selftest)
-│   ├── meter.py             # context meter: main and executer ladders (--selftest)
-│   ├── card.py              # SessionStart: emits card.md, resets meter levels on compact (--selftest)
-│   └── card.md              # the delegation card, at most 250 tokens
+│   ├── hooks.json           # git guard (PreToolUse/Bash|PowerShell), card (SessionStart), main meter (UserPromptSubmit, PostToolUse Agent|Task), focus gate (Stop)
+│   ├── git_guard.py         # denies destructive git for subagents; in-process main meter and focus tick (--selftest)
+│   ├── meter.py             # context meter: main and executer ladders; calls focus on prompts (--selftest)
+│   ├── card.py              # SessionStart: emits card.md, resets meter levels on compact, focus re-inject (--selftest)
+│   ├── card.md              # the delegation card, at most 250 tokens
+│   └── focus.py             # focus tracker library + Stop gate: `focus.py stop` (--selftest)
 ├── commands/
 │   ├── setup.md             # /delegate-kit:setup
 │   ├── run.md               # /delegate-kit:run — hand an objective to the director
 │   └── director.md          # /delegate-kit:director — director mode on/off for a project
 └── skills/
-    └── subagents/
-        ├── SKILL.md         # the /subagents delegation playbook
-        └── partition.md     # reference: partition procedure, pipelining, git guard
+    ├── subagents/
+    │   ├── SKILL.md         # the /subagents delegation playbook
+    │   └── partition.md     # reference: partition procedure, pipelining, git guard
+    └── focus/
+        └── SKILL.md         # /delegate-kit:focus: the tracker rules for the model
 ```
 
 Note there is no `agents/` directory: composed definitions are installed to `~/.claude/agents/`, so
@@ -611,7 +718,9 @@ root isn't exported to a subagent's shell):
 ├── dk                       # sh launcher with the interpreter baked in
 ├── partition.py
 ├── bench.py
-└── squash.py
+├── squash.py
+├── meter.py, card.py, card.md, focus.py   # hook scripts
+└── config.json              # one level up: ~/.claude/delegate-kit/config.json
 ```
 
 ## Contributing
