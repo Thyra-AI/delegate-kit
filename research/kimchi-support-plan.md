@@ -2,7 +2,7 @@
 
 Written 2026-12-16 against the local Kimchi harness v1.43.3 (bundled in Kimchi Studio), its source at
 tag `v1.43.3`, the official docs, and this repo at 0.11.0.
-Status: Phases 0 and 1 done; Phase 2 not started. The harness was tested with a scripted fake model on localhost.
+Status: Phases 0 to 2 built. Phase 2 still needs its live session with a real model, and a run on Windows. The harness was tested with a scripted fake model on localhost.
 Repeated on macOS with Kimchi 1.63.0: every Phase 0 fact still holds (see "What Phase 1 changed").
 No real Kimchi model has run these agents, so model quality is untested.
 
@@ -16,7 +16,8 @@ tools and model, a subagent's `git push` is blocked, `dk partition` runs, and ev
 
 ## Picking this up on another machine
 
-This branch holds 0.11.0 (focus tracking), this plan and Phase 1. Next step: Phase 2, after asking the user.
+This branch holds 0.11.0 (focus tracking), this plan and Phases 1 and 2.
+Next step: the real-model acceptance run, after asking the user.
 Needs Python 3.8+. `python bin/check.py` should print `ok:`. Testing the Kimchi side also needs Kimchi installed;
 check its version, since the results below are for v1.43.3. Rerun `/delegate-kit:setup` there to install the agents.
 
@@ -30,7 +31,7 @@ check its version, since the results below are for v1.43.3. Rerun `/delegate-kit
    installed package. Ours is written for `sh` and Claude, and Kimchi runs hooks through `cmd.exe` on Windows.
 3. **Guard subagents with a Kimchi extension, not hooks.** Tested: a native `PreToolUse` hook fired for the main
    session only, while an extension's `tool_call` handler blocked `bash` in both. A subagent is recognisable by
-   `parentSession` in its session header. An agent with `extensions: false` does not load the guard, so use that
+   the `kimchi:subagent-session` entry in its session (not by `parentSession`, see Phase 2). An agent with `extensions: false` does not load the guard, so use that
    setting only for agents with no tools.
 4. **The main session is the director.** Kimchi never gives subagents the `Agent` tool, so `director` is not
    installed as an agent.
@@ -109,10 +110,11 @@ Accept when: composed Claude output is byte-identical to before, and both hosts 
   happens only when a work unit declares `delivers`, or with `partition --deliverables`.
 - **Kimchi's `dk` has no `bench` and no `hook`.** Both read Claude data. W11 to W13 add them.
 - **Kit directory.** `hooks/kitdir.py` holds the rule. The Kimchi launcher sets `DELEGATE_KIT_DIR`, so its scripts
-  ignore `CLAUDE_CONFIG_DIR`. `git_guard.py` has an eighth copy of the rule, left for W6.
+  ignore `CLAUDE_CONFIG_DIR`. `git_guard.py` had an eighth copy of the
+  rule, removed in W6.
 - **`max_turns`** for agents other than the executer are first guesses, like the models.
-- **Agent text that is not true on Kimchi yet:** "a hook blocks" destructive git (until W7), the executer's size
-  budget notes (until W12), and the `dk bench` steps in simple-tasks (until W13).
+- **Agent text that was not true on Kimchi:** handled in Phase 2, by the guard and by a short "On Kimchi" section in the
+  executer and simple-tasks prompts.
 - **Checks.** `check.py` runs both hosts; `--host kimchi --live` spawns the composed agents in the installed Kimchi.
 
 ### Phase 2: usable on Kimchi
@@ -126,6 +128,25 @@ Accept when: composed Claude output is byte-identical to before, and both hosts 
 | W10 | Setup asks which host(s) to install; plain `compose.py --host kimchi` also works. README section | W1, W7, W8 |
 
 Accept when the "Done means" list above passes in a live session with a real model, which needs Kimchi credit. This is the first release.
+
+#### What Phase 2 found (built 2026-12-16)
+
+- **`parentSession` does not identify a subagent.** `/branch`, `/clone` and `--fork` set it on ordinary sessions too, so
+  the planned test would have blocked the user's own pushes after a branch. The guard looks for the
+  `kimchi:subagent-session` entry instead (present in 1.27.0, 1.43.3 and 1.63.0). Unsaved sessions have neither, so it
+  also recognises our agents by the generated note in their prompt. Gaps: other agents in unsaved sessions are not
+  guarded, and a fork of a subagent's session still counts as a subagent.
+- **The guard runs `git_scan.py` with Python directly**, not through `dk`, so it needs no `sh`. It fails open with one
+  warning.
+- **Testing can cost money.** Outside `yolo` mode Kimchi can ask a real model whether a command is safe. The probe now
+  runs in `yolo` mode, and the install check runs under an empty `HOME` with no login.
+- **Subagent `bash` stops after 120 seconds** without a `timeout`. The executer and simple-tasks prompts say so.
+- **`skills: false` on every agent,** as on Claude; otherwise each prompt lists every skill the user has.
+- **Own skill file.** `hosts/kimchi/SKILL.md` is written for Kimchi. `partition.md` stays shared, with edits that fail
+  the compose if the source is reworded.
+- **Backups.** `delegate-kit/installed.json` records what we wrote; anything else is moved to numbered backups.
+
+Still open: a real-model session, Windows (the guard and the `powershell` tool), and Kimchi Studio's window.
 
 ### Phase 3: parity
 

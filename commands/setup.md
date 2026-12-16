@@ -91,6 +91,11 @@ Claude Code?** (for example through a proxy or `ANTHROPIC_BASE_URL`). It sets `f
 If `~/.claude/delegate-kit/config.json` exists, read its `focus.auto` and list that one first as the current
 choice; otherwise list `off` first. Whatever they pick, `/delegate-kit:focus` stays available by hand.
 
+**Only if Kimchi is here** (`command -v kimchi` succeeds), add a fourth, single-select question to the same call:
+**where to install** — `Claude Code` (first), `Claude Code and Kimchi`, or `Kimchi only`. Never install for
+Kimchi without this answer: it writes into the user's Kimchi folder. With `Kimchi only`, skip step 4 and ignore
+the director-model and focus answers; they don't apply there.
+
 ## 4. Compose
 
 ```
@@ -107,9 +112,26 @@ Composition is **declarative, not incremental**: the output is a function of the
 plus the enabled set, so re-running with a smaller set genuinely removes an integration —
 tools and prose both. That's how you uninstall one.
 
+### Kimchi, if they picked it
+
+```
+<py> "${CLAUDE_PLUGIN_ROOT}/bin/compose.py" --host kimchi --list
+<py> "${CLAUDE_PLUGIN_ROOT}/bin/compose.py" --host kimchi --enable <names> --dry-run
+```
+
+Kimchi has its own MCP servers, so choose the names again: from the fragments the user picked above, leave out any
+with a `detect_mcp` whose `mcp_present` is false in this list. Show the user the dry run's `would move` lines, if
+there are any: those are files of theirs that make way, kept in `delegate-kit/backup/` under the Kimchi folder.
+Then run the second command without `--dry-run`. It prints every path it wrote; it needs no other flags.
+
 ## 5. Report
 
-Tell the user:
+If you installed for Kimchi, tell the user: restart Kimchi; the fleet is the `subagents` skill plus
+`/delegate-kit-run <objective>`, and the main session is the director; `researcher` now replaces Kimchi's built-in
+Researcher; a git guard extension blocks pushes and destructive git in subagents; what was moved to the backup
+folder. The size meter, focus, session card and `dk bench` are Claude Code only for now.
+
+For Claude Code, tell the user:
 
 - which agents were written, and which integrations each ended up with (the script prints
   this per file — `thinker`, `super-thinker` and `director` take none by design: the first two

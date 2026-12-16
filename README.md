@@ -66,6 +66,40 @@ You then have:
 > did, its copies would register alongside the composed ones under the same names, and which one a
 > caller spawns would be a coin flip.
 
+### Kimchi
+
+The same fleet runs on [Kimchi](https://github.com/getkimchi/kimchi), on open-weight models. `/delegate-kit:setup` offers it when
+`kimchi` is on PATH. Without Claude Code, clone this repo and run:
+
+```
+python bin/compose.py --host kimchi --list            # optional integrations and what Kimchi has
+python bin/compose.py --host kimchi --enable "" --dry-run
+python bin/compose.py --host kimchi --enable ""
+```
+
+It installs into `~/.config/kimchi/harness` (or `$KIMCHI_CODING_AGENT_DIR`). Restart Kimchi afterwards.
+
+| Installed | What it is |
+|---|---|
+| `agents/*.md` | the seven workers; `researcher` replaces Kimchi's built-in Researcher |
+| `skills/subagents/` | the playbook, written for Kimchi, with the model to pass for each agent |
+| `prompts/delegate-kit-run.md` | `/delegate-kit-run [--plan-only] <objective>` |
+| `extensions/delegate-kit-guard.js` | the git guard: blocks pushes and destructive git in subagents, never in your session |
+| `delegate-kit/` | the `dk` launcher and its scripts, `backup/`, and the list of installed files |
+
+Anything of yours at those paths is moved to `delegate-kit/backup/` first. To uninstall, delete the files listed in
+`delegate-kit/installed.json`, then the `delegate-kit/` folder.
+
+What differs from Claude Code:
+
+- **No `director` agent.** Kimchi never lets a subagent spawn others, so your session is the director.
+- **The model is passed on every spawn.** Kimchi ignores the model in an agent's file; the skill tells the main session which to pass.
+- **MCP.** An agent reaches only the servers an enabled integration grants it. The others are kept out.
+- **Not there yet:** the size meter, focus tracking, the session card and `dk bench`.
+
+The harness behaviour was tested on Kimchi 1.63.0 with a scripted model (`python bin/check.py --host kimchi --live` repeats
+it). The choice of models is a starting point, not benchmarked.
+
 ## Usage
 
 Ask the main agent to route work, or invoke the playbook directly:
@@ -691,11 +725,13 @@ delegate-kit/
 ├── hooks/
 │   ├── hooks.json           # git guard (PreToolUse/Bash|PowerShell), card (SessionStart), main meter (UserPromptSubmit, PostToolUse Agent|Task), focus gate (Stop)
 │   ├── git_guard.py         # denies destructive git for subagents; in-process main meter and focus tick (--selftest)
+│   ├── git_scan.py          # judges one command line; shared by git_guard.py and the Kimchi guard (--selftest)
 │   ├── meter.py             # context meter: main and executer ladders; calls focus on prompts (--selftest)
 │   ├── card.py              # SessionStart: emits card.md, resets meter levels on compact, focus re-inject (--selftest)
 │   ├── card.md              # the delegation card, at most 250 tokens
 │   ├── focus.py             # focus tracker library + Stop gate: `focus.py stop` (--selftest)
 │   └── kitdir.py            # where the kit keeps its files; shared by the hooks and bin/ scripts
+├── hosts/kimchi/            # what only Kimchi gets: guard extension, skill, run prompt
 ├── commands/
 │   ├── setup.md             # /delegate-kit:setup
 │   ├── run.md               # /delegate-kit:run — hand an objective to the director

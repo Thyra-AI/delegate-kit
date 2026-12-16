@@ -13,6 +13,7 @@ files in ~/.config/kimchi/harness when it starts.
 `python bin/check.py --host kimchi --live` reuses run_kimchi() here on the agents compose writes.
 """
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -79,10 +80,13 @@ def make_handler(seen, scripts):
         def do_POST(self):
             req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             msgs = req["messages"]
-            found = re.search(r"SCRIPT:(\w+)", " ".join(text(m["content"]) for m in msgs if m["role"] == "user"))
-            name = found.group(1) if found else None
+            found = re.findall(r"SCRIPT:(\w+)", " ".join(text(m["content"]) for m in msgs if m["role"] == "user"))
+            name = found[-1] if found else None  # the last one: a forked session still holds its parent's
             step = sum(len(m.get("tool_calls") or []) for m in msgs if m["role"] == "assistant")
-            seen.append({"script": name, "model": req["model"],
+            seen.append({"script": name,
+                         "system": " ".join(text(m["content"]) for m in msgs if m["role"] in ("system", "developer")),
+                         "user": " ".join(text(m["content"]) for m in msgs if m["role"] == "user"),
+                         "model": req["model"],
                          "tools": [t["function"]["name"] for t in req.get("tools") or []],
                          "effort": req.get("reasoning_effort"),
                          "results": [text(m["content"]) for m in msgs if m["role"] == "tool"]})
@@ -120,8 +124,11 @@ def find_kimchi():
     return None
 
 
-def run_kimchi(kimchi, scripts, write_agents, timeout=TIMEOUT):
-    """Run `kimchi -p SCRIPT:MAIN` once in a throwaway project against the fake model.
+def run_kimchi(kimchi, scripts, write_agents, timeout=TIMEOUT, prompt="SCRIPT:MAIN", args=(), env=None):
+    """Run `kimchi -p <prompt>` once in a throwaway project against the fake model.
+
+    Runs in yolo mode on purpose: in the other modes Kimchi asks a real model (on the user's account)
+    whether a command is safe. So scripts may only hold commands that are harmless in an empty folder.
 
     `write_agents(dir)` fills the project's agents folder. Returns (requests the model saw, bash calls
     the extension saw, stderr, whether Kimchi had to be stopped at the timeout)."""
@@ -144,8 +151,8 @@ def run_kimchi(kimchi, scripts, write_agents, timeout=TIMEOUT):
         try:
             run = subprocess.run(
                 [kimchi, "-p", "--approve", "--no-auto-update", "--model", "mock/main",
-                 "--session-dir", str(Path(tmp) / "sessions"), "--allow-tool", "bash(echo *)", "SCRIPT:MAIN"],
-                cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                 *(args or ("--session-dir", str(Path(tmp) / "sessions"))), "--allow-tool", "bash(echo *)", prompt],
+                cwd=root, env=dict(os.environ, KIMCHI_PERMISSIONS="yolo", **(env or {})), capture_output=True, text=True, encoding="utf-8", errors="replace",
                 stdin=subprocess.DEVNULL, timeout=timeout)
             stderr = run.stderr
         except subprocess.TimeoutExpired:

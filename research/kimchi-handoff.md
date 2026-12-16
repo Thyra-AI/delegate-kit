@@ -1,7 +1,7 @@
 # Handoff: build Kimchi support
 
-> **Phase 1 is done** (2026-12-16). What follows is the brief it was built from. For what changed and what is next, read
-> [the plan](kimchi-support-plan.md), "What Phase 1 changed from the plan". Ask the user before starting Phase 2.
+> **Phases 1 and 2 are built** (2026-12-16). What follows is the brief it was built from. For what changed and what is next, read
+> [the plan](kimchi-support-plan.md), "What Phase 1 changed from the plan" and "What Phase 2 found". Ask the user before running real models.
 
 For the Claude session continuing this work on another machine. You have none of the earlier conversation;
 this file and [kimchi-support-plan.md](kimchi-support-plan.md) are everything you need.
