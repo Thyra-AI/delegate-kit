@@ -24,6 +24,14 @@ wus.json is a list of
   {"id","title","kind":"build|apply|wire|verify|fix|research",
    "seeds":{"symbols":[],"patterns":[],"paths":[],"globs":[],"additive":[]},
    "depends_on":[],"readonly":false}
+Optional fields: "size":"small|medium|large", and "delivers":"<deliverable>" — the reviewable
+unit this WU ships in (one branch/MR per deliverable, stacked ship-oldest-first; WUs sharing a
+name form one deliverable). Deliverables are planned when some WU declares "delivers" or with
+--deliverables, which buckets clusters by directory prefix (AUTO_DELIVERABLES: review the split) or,
+when there is no clean split, emits one implicit "main" deliverable. Otherwise the plan is unchanged.
+The plan gains a "deliverables" section: an ordered list of {name, clusters, tags, branch, base,
+layers, primary_files} — each deliverable's base is the previous deliverable's branch; the first
+bases on base_sha.
 
 Isolation. Every planned file touch has a mode: `exclusive` (default) or `additive` (Markdown
 files, paths/globs a WU lists in seeds.additive (they also seed the WU), and `--additive GLOB`).
@@ -699,14 +707,17 @@ def build_map(wus, repo, args):
             warns.append({"code": "INPUT", "cluster": "", "msg": clip("%s: unknown kind %r (want %s), treated as apply" % (wu["id"], wu["kind"], "|".join(KINDS)))})
         if wu.get("size_bad") is not None:
             warns.append({"code": "INPUT", "cluster": "", "msg": clip("%s: invalid size %r (want small|medium|large), using medium" % (wu["id"], wu["size_bad"]))})
-        wu_out.append({
+        entry = {
             "id": wu["id"], "title": wu["title"], "kind": wu["kind"], "size": wu.get("size", "medium"),
             "readonly": wu["readonly"],
             "depends_on": wu["depends_on"], "seeds": wu["seeds"], "planned": planned,
             "excluded": {"hits": excluded["hits"], "files": len(excluded["files"])},
             "hits": {p: {"hits": h["hits"], "hit_lines": h["hit_lines"], "comment_hits": h["comment_hits"],
                          "via": sorted(h["via"])} for p, h in sorted(hits.items())},
-        })
+        }
+        if wu.get("delivers"):
+            entry["delivers"] = wu["delivers"]  # map entries keep their exact shape when undeclared
+        wu_out.append(entry)
     for p in sorted(lines_by_file.keys() | set(p for w in wu_out for p in w["hits"])):
         st = file_static(repo, p, sorted(lines_by_file.get(p, ())), args.bpt)
         if st:
@@ -757,12 +768,15 @@ def load_wus(path):
         wseeds = {k: [str(x) for x in (seeds.get(k) or [])] for k in ("symbols", "patterns", "paths", "globs")}
         if seeds.get("additive"):  # only when declared, so existing maps keep their exact shape
             wseeds["additive"] = [str(x) for x in seeds["additive"]]
+        delivers = w.get("delivers")
+        delivers = _slug(delivers) if delivers is not None and str(delivers).strip() else None
         out.append({
             "id": wid, "title": str(w.get("title") or wid), "kind": kind,
             "size": size, "size_bad": size_bad,
             "readonly": bool(w.get("readonly", False)),
             "depends_on": [str(d) for d in (w.get("depends_on") or [])],
             "seeds": wseeds,
+            **({"delivers": delivers} if delivers else {}),
         })
     return out
 
@@ -1116,6 +1130,11 @@ def build_plan(m, p):
         "input_warnings": warns, "warnings": [],
         "isolation": isolation,
     }
+    if p.get("deliverables"):
+        plan["auto_deliverables"] = True
+    for w in wus:
+        if w.get("delivers"):
+            plan["wus"][w["id"]]["delivers"] = w["delivers"]
     if wtree:
         run = re.sub(r"[^0-9A-Za-z._-]", "-", str(p.get("run") or (m.get("head") or "")[:8] or "run"))
         plan["run"] = run
@@ -1131,7 +1150,108 @@ def build_plan(m, p):
     return plan
 
 
+# ---------------------------------------------------------------- deliverables
+
+DELIVER_OVERSIZE_FILES = 8  # aggregated primary files per deliverable that triggers DELIVERABLE_OVERSIZE
+
+
+def _slug(s):
+    return re.sub(r"[^0-9a-z._-]+", "-", str(s).strip().lower()).strip("-._") or "x"
+
+
+def _auto_prefix(c):
+    """Nominal layer/slice label of a cluster for auto-bucketing: the most common parent-
+    directory segment of its files (kimchi-studio-shaped: 'renderer', 'main', 'e2e');
+    root-level files count as 'root'."""
+    cnt = collections.Counter()
+    for f in c.get("files") or []:
+        parts = f["path"].strip("/").split("/")
+        cnt[parts[-2] if len(parts) > 1 else "root"] += 1
+    return cnt.most_common(1)[0][0] if cnt else "root"
+
+
+def compute_deliverables(plan):
+    """Review units: groups of clusters a human reviews and merges together, stacked
+    ship-oldest-first (deliverable i bases on deliverable i-1's branch; the first bases on
+    base_sha). Naming precedence: an explicit WU 'delivers' name (conflicting names inside one
+    cluster -> sorted-first wins, conflict reported) > auto directory-prefix bucket. When no WU
+    declares anything and the buckets don't split cleanly (<2 commit-bearing clusters, or one
+    prefix total), everything lands in one implicit 'main' deliverable — zero ceremony.
+    Returns (deliverables, conflicts{cluster_id: [declared names]}, auto_fired)."""
+    clusters = [c for c in plan.get("clusters") or [] if c.get("commit_tag")]
+    wus = plan.get("wus") or {}
+    conflicts, names = {}, {}
+    for c in clusters:
+        declared = sorted({_slug(n) for n in ((wus.get(w) or {}).get("delivers") for w in c["wus"]) if n})
+        if len(declared) > 1:
+            conflicts[c["id"]] = declared
+        names[c["id"]] = declared[0] if declared else None
+    explicit = any(names.values())
+    for c in clusters:
+        if names[c["id"]] is None:
+            names[c["id"]] = _auto_prefix(c)
+    if not explicit and (len(clusters) < 2 or len(set(names.values())) < 2):
+        names = {c["id"]: "main" for c in clusters}
+        auto_fired = False
+    else:
+        auto_fired = not explicit
+    groups, seen = [], {}
+    for c in sorted(clusters, key=lambda c: (c.get("layer", 0), nat_key(names[c["id"]]))):
+        n = names[c["id"]]
+        g = seen.get(n)
+        if g is None:
+            g = seen[n] = {"name": n, "clusters": [], "tags": [], "layers": set(),
+                           "files": collections.Counter()}
+            groups.append(g)
+        g["clusters"].append(c["id"])
+        g["tags"].append(c["commit_tag"].strip("[]"))
+        g["layers"].add(c.get("layer", 0))
+        for f in c.get("files") or []:
+            if f.get("w", True):
+                g["files"][f["path"]] += 1
+    slug = _slug(plan.get("run") or (plan.get("base_sha") or "")[:8] or "run")
+    dels, prev = [], None
+    for g in groups:
+        branch = "dk/%s/%s" % (slug, _slug(g["name"]))
+        dels.append({"name": g["name"], "clusters": g["clusters"], "tags": g["tags"],
+                     "branch": branch, "base": prev or plan.get("base_sha") or "main",
+                     "layers": sorted(g["layers"]), "primary_files": len(g["files"])})
+        prev = branch
+    return dels, conflicts, auto_fired
+
+
 # ---------------------------------------------------------------- check
+
+
+def deliverable_rollup(plan, stats):
+    """Roll the after-audit up per deliverable (review unit): tagged commits, files touched
+    outside the plan, and same-layer collisions. Every stats key (a commit tag or a WU id)
+    is attributed back through its cluster; the residue nothing can be attributed to is
+    reported on its own line."""
+    tag_cluster = {}
+    for c in plan.get("clusters") or []:
+        if c.get("commit_tag"):
+            tag_cluster[c["commit_tag"].strip("[]")] = c["id"]
+        for w in c["wus"]:
+            tag_cluster[w] = c["id"]
+    lines = ["deliverables (attribution roll-up):"]
+    for i, d in enumerate(plan.get("deliverables") or []):
+        commits = unplanned = collisions = 0
+        own = set(d["clusters"])
+        for tag, st in stats.items():
+            if tag is None or tag_cluster.get(tag) not in own:
+                continue
+            commits += st.get("commits", 0)
+            unplanned += st.get("unplanned", 0)
+            collisions += st.get("collisions", 0)
+        verdict = "clean" if not (unplanned or collisions) else "%d unplanned file(s), %d collision(s)" % (
+            unplanned, collisions)
+        lines.append("  D%d %s [%s] -> %s: %d commit(s), %s" % (
+            i + 1, d["name"], ",".join(d["tags"]), d["branch"], commits, verdict))
+    loose = stats.get(None) or {}
+    if loose.get("commits"):
+        lines.append("  (unattributable: %d commit(s) with no tag, or a tag not in the plan)" % loose["commits"])
+    return "\n".join(lines)
 
 
 def normalize(plan):
@@ -1291,6 +1411,22 @@ def compute_warnings(plan):
             warn("INTERFACE_NOT_FIRST", qid, "%s imports %s built in %s (L%d) but runs at L%d" % (
                 qid, ", ".join(sorted(set(fl))[:2]), cid, byc[cid]["layer"], byc[qid]["layer"]))
 
+    dels, dconflicts, dauto = [], {}, False
+    plan.pop("deliverables", None)
+    if plan.get("auto_deliverables") or any(w.get("delivers") for w in wus.values()):
+        dels, dconflicts, dauto = compute_deliverables(plan)
+        plan["deliverables"] = dels
+    for cid, declared in sorted(dconflicts.items()):
+        warn("DELIVERABLE_CONFLICT", cid, "%s: WUs declare different deliverables (%s); assigned '%s'" % (
+            cid, ", ".join(declared), declared[0]))
+    if dauto and len(dels) > 1:
+        warn("AUTO_DELIVERABLES", "", "no WU declared 'delivers'; auto-split into %d deliverables by directory prefix (%s) — review the split" % (
+            len(dels), ", ".join(d["name"] for d in dels)))
+    for d in dels:
+        if d["primary_files"] > DELIVER_OVERSIZE_FILES:
+            warn("DELIVERABLE_OVERSIZE", "", "deliverable '%s' aggregates %d primary files (> %d): split it or justify in the report" % (
+                d["name"], d["primary_files"], DELIVER_OVERSIZE_FILES))
+
     g = plan.get("graph") or {}
     if g.get("used") and g.get("stale"):
         warn("GRAPH_STALE", "", "graphify graph built at %s, HEAD differs; community hints may be stale" % (
@@ -1320,7 +1456,12 @@ def additive_checker(plan):
     return fn
 
 
-def check_after(plan, base, root):
+def check_after(plan, base, root, stats=None):
+    """Audit base..HEAD commits against the plan. Returns (warnings, ncommits, ntagged).
+
+    `stats`, when passed a dict, is filled per commit tag with
+    {"commits": int, "unplanned": int(files outside every cluster)}; stats[None] collects
+    untagged commits. The caller rolls it up per deliverable (check --after does)."""
     out = []
     rc, txt = run_git(["log", "--name-only", "--format=%x1e%H%x1f%s", "%s..HEAD" % base], root)
     if rc != 0:
@@ -1338,6 +1479,11 @@ def check_after(plan, base, root):
     for c in clusters:
         planned.update(f["path"] for f in c["files"])
         planned.update(c["tests"])
+    if stats is not None:
+        stats.clear()
+        stats[None] = {"commits": 0, "unplanned": 0, "collisions": 0}
+        for tag in tag_cluster:
+            stats.setdefault(tag, {"commits": 0, "unplanned": 0, "collisions": 0})
     touched = collections.defaultdict(lambda: collections.defaultdict(list))
     untagged, unplanned = [], collections.defaultdict(set)
     ncommits = ntagged = 0
@@ -1348,6 +1494,8 @@ def check_after(plan, base, root):
         ncommits += 1
         m = re.match(r"^\[([^\]\s]+)\]", subj)
         tag = m.group(1) if m else None
+        if stats is not None:
+            stats[tag if tag in tag_cluster else None]["commits"] += 1
         if not tag:
             untagged.append("%s %s" % (sha[:7], subj[:50]))
         elif tag not in tag_cluster:
@@ -1360,6 +1508,8 @@ def check_after(plan, base, root):
                 continue
             if f not in planned:
                 unplanned[tag or "-"].add(f)
+                if stats is not None:
+                    stats[tag if tag in tag_cluster else None]["unplanned"] += 1
             if tag:
                 touched[f][tag].append(sha[:7])
     if untagged:
@@ -1383,6 +1533,10 @@ def check_after(plan, base, root):
     for (a, b), fs in sorted(pairs.items()):
         out.append({"code": "COLLISION", "cluster": tag_cluster[a], "msg": clip("[%s] and [%s] (same layer) both touched: %s%s" % (
             a, b, ", ".join(fs[:3]), " +%d" % (len(fs) - 3) if len(fs) > 3 else ""))})
+        if stats is not None:
+            for t in (a, b):
+                if t in stats:
+                    stats[t]["collisions"] += 1
     return out, ncommits, ntagged
 
 
@@ -1410,6 +1564,13 @@ def render(plan, warnings):
         len(plan["layers"]), fmt_k(s.get("tokens", 0)), s.get("hops", "?"),
         " / %s" % fmt_usd(s["est_cost"]) if "est_cost" in s else "", srcs)
         + (" | isolation: worktree (run %s)" % plan.get("run", "?") if plan.get("isolation") == "worktree" else ""))
+    dels = plan.get("deliverables") or []
+    if dels:
+        lines.append("deliverables (review units; ship oldest-first):")
+        for i, d in enumerate(dels):
+            lines.append("  D%d %s [%s] %d primary files, L%s | branch %s <- %s" % (
+                i + 1, d["name"], ",".join(d["tags"]), d["primary_files"],
+                ",".join(str(x) for x in d["layers"]), d["branch"], d["base"]))
     for c in plan["clusters"]:
         lines.append("L%d %s %s %s  %df est %s/%dh%s tests:%d%s%s  %s" % (
             c["layer"], c["id"], c.get("commit_tag") or "[no-commit]", ",".join(c["wus"]), len(c["files"]),
@@ -1533,6 +1694,8 @@ def add_plan_args(p):
                    help="file/glob whose touches are additive (repeatable; *.md always is; only used with --isolation worktree)")
     p.add_argument("--run", default=None, metavar="NAME",
                    help="run id in branch names dk/<run>/<Wn> (default: first 8 chars of base_sha)")
+    p.add_argument("--deliverables", action="store_true",
+                   help="split the plan into review units by directory even when no WU declares \"delivers\"")
     p.add_argument("--calibration", default=None, metavar="FILE",
                    help="calibration.json to load (default <config>/delegate-kit/calibration.json if it exists)")
     p.add_argument("--no-calibration", action="store_true", dest="no_calibration",
@@ -1597,6 +1760,7 @@ def plan_params(a):
     out["isolation"] = getattr(a, "isolation", None) or "shared"
     out["additive"] = [posix(g) for g in (getattr(a, "additive", None) or [])]
     out["run"] = getattr(a, "run", None)
+    out["deliverables"] = bool(getattr(a, "deliverables", False))
     out["source"] = {"calibration": cpath if calibrated else None, "calibrated": calibrated, "flags": sorted(flags)}
     if calibrated:
         out["source"].update(meta)
@@ -1831,8 +1995,12 @@ def cmd_check(a):
         elif not base:
             print("after: no --base and plan has no base_sha, skipped")
         else:
-            aw, n, t = check_after(plan, base, root)
+            stats = {}
+            aw, n, t = check_after(plan, base, root, stats=stats)
             print("after: %d commit(s) since %s, %d tagged" % (n, base[:8], t))
+            dels = plan.get("deliverables") or []
+            if dels:
+                print(deliverable_rollup(plan, stats))
             print(dump_warnings_only(aw) if aw else "after: no collisions, unplanned files or untagged commits")
 
 
@@ -2367,6 +2535,37 @@ def selftest():
         return {"head": "h" * 40, "files": {n: _map_file("docs" if n.endswith(".md") else "python") for n in names},
                 "wus": wus}
 
+    # ---- deliverables: opt-in review units (pure planning, no git)
+    def dmap(*names):
+        paths = ("ui/a.py", "ui/b.py", "db/c.py")
+        m = iso_map([_map_wu("W%d" % (i + 1), "apply", {f: 1}) for i, f in enumerate(paths)], paths)
+        for wu, name in zip(m["wus"], names):
+            if name:
+                wu["delivers"] = name
+        return m
+
+    def dsum(plan):
+        return [(d["name"], d["tags"], d["base"]) for d in plan["deliverables"]]
+
+    pd = build_plan(dmap(), dict(P, run="t"))
+    eq("deliverables are off by default", ("deliverables" in pd, "deliverables" in render(pd, pd["warnings"]),
+                                           [w for w in pd["warnings"] if "DELIVERABLE" in w["code"]]), (False, False, []))
+    pd = build_plan(dmap("api", "api", "store"), dict(P, run="t"))
+    base0 = pd["base_sha"] or "main"
+    slug0 = _slug((pd["base_sha"] or "")[:8] or "run")
+    eq("declared deliverables group and stack", dsum(pd),
+       [("api", ["W1", "W2"], base0), ("store", ["W3"], "dk/%s/api" % slug0)])
+    pd = build_plan(dmap(), dict(P, deliverables=True))
+    eq("--deliverables splits by directory", ([(d["name"], d["tags"]) for d in pd["deliverables"]],
+                                              [w["code"] for w in pd["warnings"] if "DELIVERABLE" in w["code"]]),
+       ([("db", ["W3"]), ("ui", ["W1", "W2"])], ["AUTO_DELIVERABLES"]))
+    same = iso_map([_map_wu("W1", "apply", {"a.py": 1}), _map_wu("W2", "apply", {"a.py": 1})], ("a.py",))
+    same["wus"][0]["delivers"], same["wus"][1]["delivers"] = "x", "b"
+    pd = build_plan(same, dict(P))
+    eq("one cluster, two names: sorted-first wins and is reported",
+       ([d["name"] for d in pd["deliverables"]], [w["code"] for w in pd["warnings"] if "DELIVERABLE" in w["code"]]),
+       (["b"], ["DELIVERABLE_CONFLICT"]))
+
     names = ("x.py", "y.py", "doc.md", "reg.txt", "c.json", "d.json")
     mi = iso_map([_map_wu("W1", "apply", {"x.py": 1, "doc.md": 1}), _map_wu("W2", "apply", {"y.py": 1, "doc.md": 1})], names)
     pw = build_plan(mi, dict(P, isolation="worktree", run="t"))
@@ -2561,6 +2760,20 @@ def selftest():
             eq("join layer 1", (rc, git(integ, "log", "--reverse", "--format=%s", head + "..HEAD").split("\n")),
                (0, ["[W1] first", "[W2] first", "[W2] second", "[W3] c"]))
             eq("check --after for the whole run", check_after(plan, head, integ), ([], 4, 4))
+            plan["auto_deliverables"] = True
+            compute_warnings(plan)
+            stats = {}
+            eq("check --after with stats collection", check_after(plan, head, integ, stats=stats), ([], 4, 4))
+            eq("deliverable roll-up attributes commits per deliverable",
+               deliverable_rollup(plan, stats),
+               "deliverables (attribution roll-up):\n  D1 main [W1,W2,W3] -> dk/t/main: 4 commit(s), clean")
+            put(integ, "a.py", "loose\n", append=True)
+            commit(integ, "no tag here", "a.py")
+            stats = {}
+            aw = check_after(plan, head, integ, stats=stats)[0]
+            eq("untagged commit surfaces in the roll-up's unattributable line",
+               ([w["code"] for w in aw], "unattributable: 1 commit(s)" in deliverable_rollup(plan, stats)),
+               (["UNTAGGED"], True))
 
         with tempfile.TemporaryDirectory() as d:
             integ = os.path.join(d, "int")
