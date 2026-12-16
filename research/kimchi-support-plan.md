@@ -1,0 +1,146 @@
+# Plan: delegate-kit on Kimchi
+
+Written 2026-12-16 against the local Kimchi harness v1.43.3 (bundled in Kimchi Studio), its source at
+tag `v1.43.3`, the official docs, and this repo at 0.11.0.
+Status: Phase 0 done, nothing built yet. The harness was tested with a scripted fake model on localhost.
+No real Kimchi model has run these agents, so model quality is untested.
+
+## Goal
+
+One codebase, two hosts. `compose.py --host claude` keeps today's behaviour exactly.
+`compose.py --host kimchi` installs working agents, skill, commands and git guard into Kimchi.
+
+Done means: in a fresh Kimchi session on this Windows machine, all seven workers spawn with the right
+tools and model, a subagent's `git push` is blocked, `dk partition` runs, and every Claude check still passes.
+
+## Picking this up on another machine
+
+This branch holds 0.11.0 (focus tracking) and this plan. Next step: W1, then the rest of Phase 1.
+Needs Python 3.8+. `python bin/check.py` should print `ok:`. Testing the Kimchi side also needs Kimchi installed;
+check its version, since the results below are for v1.43.3. Rerun `/delegate-kit:setup` there to install the agents.
+
+## Decisions
+
+1. **Don't merge `origin/kimchi`.** It replaces Claude behaviour instead of adding a host. `hooks.json`,
+   `meter.py` and `card.py` merge without conflict but break Claude Code, and six files conflict with 0.11.0.
+   Take only: deliverables in `partition.py`, the `squash.py` selftest, the git guard's command-line mode, and
+   MCP detection from `mcp.json`.
+2. **Install by composing files, not as a Kimchi package (for now).** Kimchi auto-loads `hooks/hooks.json` from an
+   installed package. Ours is written for `sh` and Claude, and Kimchi runs hooks through `cmd.exe` on Windows.
+3. **Guard subagents with a Kimchi extension, not hooks.** Tested: a native `PreToolUse` hook fired for the main
+   session only, while an extension's `tool_call` handler blocked `bash` in both. A subagent is recognisable by
+   `parentSession` in its session header. An agent with `extensions: false` does not load the guard, so use that
+   setting only for agents with no tools.
+4. **The main session is the director.** Kimchi never gives subagents the `Agent` tool, so `director` is not
+   installed as an agent.
+
+## What Kimchi v1.43.3 does
+
+| Topic | Fact | Consequence |
+|---|---|---|
+| Agents | `~/.config/kimchi/harness/agents/*.md`, or `.kimchi/agents/` in a trusted project | New install target |
+| Tools | Lowercase: `read bash edit write grep find ls`. Tested: `Read, Grep, Glob, Bash` leaves an agent with none of them | Translate names |
+| Model pin | The spawn code uses the call's `model`, else the parent's model. Tested: `models:` alone was ignored; `model` on the call worked | Write `models:` and also tell the caller to pass `model` |
+| Extra tools | Tested: agents also get `web_fetch`, `web_search` and `mcp`, even with a `tools:` list | Add `disallowed_tools` where an agent shouldn't have them |
+| Limits | `thinking`, `max_turns`, `token_budget`, `max_duration` are native | Replaces `effort`, `maxTurns` and part of the size meter |
+| Nesting | Subagents never get `Agent` | Decision 4 |
+| Commands | `harness/prompts/foo.md` becomes `/foo`; `$ARGUMENTS` works | Port `run`; replace `setup` and `director` |
+| Skills | `harness/skills/<name>/SKILL.md` | Same format |
+| Deny rules | `permissions.json` `deny` covers subagents **and** the main session | Optional only: it would also block your own pushes |
+| Hook payload | No agent id, `transcript_path` always null | Meter and focus need an adapter |
+| Transcripts | One JSONL per subagent beside the parent's, with usage per message | `bench` needs a second reader |
+
+The branch's notes (tested on v1.27.0) are wrong about "no hook system" and "no slash commands".
+They are right that subagents can't nest, and that callers should pass `model`.
+
+## Proposed models
+
+Availability checked locally with `--list-models`. The choices are a starting point, not benchmarked.
+
+| Agent | Model (`kimchi-dev/`) | Thinking |
+|---|---|---|
+| super-thinker | `kimi-k3.1-pro` | max |
+| thinker | `glm-5.3` | high |
+| researcher, executer | `glm-5.3` | high |
+| partitioner | `glm-5.3-flash` | medium |
+| bug-hunter | `deepseek-v4.1-flash-1214` | high |
+| simple-tasks | `deepseek-v4.1-flash-1214` | low |
+
+The branch pins `kimi-k3`. Kimchi's pricing page lists that and `minimax-m3` as retiring on 2026-12-17.
+
+## Work
+
+### Phase 0: harness test (done 2026-12-16)
+
+| Question | Result |
+|---|---|
+| Tool names | Lowercase works. Capitalised names are dropped with a warning, or fail the spawn if `extensions: false` |
+| Model | Only the call's `model` is used. `thinking` in the agent file is respected |
+| Guard | An extension blocks `bash` inside subagents and can tell them from the main session |
+| Windows shell | `bash` is Git Bash 5.3, and the installed `dk` launcher runs in it |
+| No-tool agents | `tools: none`, `extensions: false`, `skills: false` gives zero tools |
+| Transcripts | One JSONL per subagent, with `parentSession`, the agent type and usage per message |
+
+Not covered: real models, the global install folders (the test used project folders), the `powershell` tool, and
+Kimchi Studio's own window. In print mode (`-p`) Kimchi sometimes printed its answer but did not exit; the cause is
+unknown, so automated tests need a timeout. The fake-model method is worth keeping for the Kimchi checks in W4: it's
+free and repeatable.
+
+### Phase 1: host support in compose
+
+Start once 0.11.0 is committed, because it touches the same files.
+
+| WU | Work | Depends on |
+|---|---|---|
+| W1 | `HostProfile` in `bin/compose.py`: directories, tool names, blocked tools, frontmatter keys, models, MCP detection, launcher. Add `--host`, default `claude` | none |
+| W2 | One shared kit-directory rule, replacing seven copies (`compose`, `meter`, `card`, `focus`, `events`, `bench`, `partition`) | W1 |
+| W3 | Render the `dk` path per host in templates and skill text | W1 |
+| W4 | `check.py --host`: current Claude expectations unchanged, plus a Kimchi table | W1 |
+| W5 | Bring over the deliverables feature and squash selftest | none |
+
+Accept when: composed Claude output is byte-identical to before, and both hosts pass `check.py`.
+
+### Phase 2: usable on Kimchi
+
+| WU | Work | Depends on |
+|---|---|---|
+| W6 | Split `git_guard.py` into scanner and host adapter | W1 |
+| W7 | Kimchi extension that sends subagent `bash` and `powershell` calls to the scanner and blocks on deny | W6 |
+| W8 | Kimchi version of the `subagents` skill: tool names, models, passing `model` per spawn, no director agent | W3 |
+| W9 | `/delegate-kit-run` prompt, with the main session orchestrating | W8 |
+| W10 | Setup asks which host(s) to install; plain `compose.py --host kimchi` also works. README section | W1, W7, W8 |
+
+Accept when the "Done means" list above passes in a live session with a real model, which needs Kimchi credit. This is the first release.
+
+### Phase 3: parity
+
+| WU | Work |
+|---|---|
+| W11 | Focus tracking through the extension. It was built for open-weight models, so it matters most here |
+| W12 | Size meter and session card, using usage data from extension events |
+| W13 | Kimchi transcript reader for `dk bench` |
+| W14 | Director mode: a launcher using `--tools` and `--append-system-prompt` |
+
+## Risks
+
+- **Existing files.** `~/.config/kimchi/harness/skills/subagents` already holds an older Claude-only copy of the skill.
+  Setup must back it up before replacing it.
+- **Name clash.** Our `researcher` overrides Kimchi's built-in Researcher. Plan: keep the name and say so in setup.
+- **Guard failure.** If Python is missing, the guard should allow the call and show a warning, as on Claude.
+  It is a guardrail, not a sandbox.
+- **Python on Windows.** `python3` is the Store stub here. Use the interpreter path compose already records.
+- **Fast releases.** Kimchi is at v1.62.0; this machine has v1.43.3. Record the tested version and repeat Phase 0 on upgrade.
+
+## Alternative: `kimchi claude`
+
+This runs Claude Code itself through Kimchi, so plugins, agents and hooks should work unchanged. Our model pins are the
+problem: names like `claude-sonnet-5-5` fail unless the Kimchi account serves Claude models. A compose option that writes
+Kimchi model ids would cover it. It's a cheap extra after W1, but it doesn't help inside Kimchi or Kimchi Studio.
+
+## Sources
+
+- https://github.com/getkimchi/kimchi (tag `v1.43.3`: `docs/agents.md`, `docs/hooks.md`, `docs/subagent-permissions.md`,
+  `src/extensions/agents/resolution/invocation-config.ts`, `src/extensions/permissions/rules.ts`)
+- https://docs.kimchi.dev/docs/coding-skills.md, https://docs.kimchi.dev/docs/claude-code.md,
+  https://docs.kimchi.dev/docs/model-apis-pricing.md
+- https://github.com/earendil-works/pi (`packages/coding-agent/docs`: packages, prompt templates, session format)
