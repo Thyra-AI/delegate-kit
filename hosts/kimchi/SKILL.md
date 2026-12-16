@@ -65,9 +65,9 @@ Reports are short: ~15 lines, ~25 for researcher, ~60 for the thinkers. For more
 
 **Partition wide work before spawning.** One executer with no schedule is fine for at most ~15 files, at most 3 areas, and no "build X, then apply X everywhere" shape. Past any of those, or before spawning more than one executer for an objective, get a schedule: spawn the partitioner or run `sh ~/.claude/delegate-kit/bin/dk partition auto`. Read [partition.md](partition.md) first.
 
-**Executer budget.** Aim for about 30 tool calls per executer. Nothing measures its context on Kimchi, so the budget depends on how you size the brief. When one returns `SIZE-HANDBACK`, spawn a fresh executer with its `remaining` list and the same tag; never resume it. An agent that hit its turn limit may return no report: read `git log` and the tree for what landed, then do the same.
+**Executer budget.** Aim for about 30 tool calls per executer. A size meter warns an executer whose context grows too large, then refuses everything but git so it can commit and hand back. When one returns `SIZE-HANDBACK`, spawn a fresh executer with its `remaining` list and the same tag; never resume it. An agent that hit its turn limit may return no report: read `git log` and the tree for what landed, then do the same.
 
-**Watch your own context.** On long work, keep a short state summary under `.delegate-kit/` (decisions, open work, schedule path, `base_sha`), and offer the user `/compact` or a fresh session before your context gets large.
+**Watch your own context.** The meter also tells you when this session is getting large. On long work, keep a short state summary under `.delegate-kit/` (decisions, open work, schedule path, `base_sha`), and offer the user `/compact` or a fresh session before your context gets large.
 
 **Scale verification to blast radius.** A comment fix needs at most a typecheck or build. A localized change needs the nearest tests plus typecheck. Only a cross-cutting change earns the wide suite.
 
@@ -78,3 +78,10 @@ Reports are short: ~15 lines, ~25 for researcher, ~60 for the thinkers. For more
 ## Whole objectives
 
 For an objective with several hops (investigate, decide, build, verify), the user can type `/delegate-kit-run <objective>`. It runs the same fleet with a ledger on disk.
+
+Two more things the user can start; suggest them, don't run them yourself:
+
+- `/delegate-kit-focus <task>` keeps a small tracker in `.delegate-kit/focus.md` for a long task, so the goal survives a long context.
+- `sh ~/.claude/delegate-kit/bin/director` in a terminal starts Kimchi as a director only: a session that can run agents and ask questions, and has no file or shell tools.
+
+After a run, `sh ~/.claude/delegate-kit/bin/dk bench <session id>` shows requests, tool calls, peak context and tokens per agent.
