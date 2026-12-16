@@ -25,6 +25,8 @@ import re
 import sys
 import time
 
+from kitdir import kit_dir
+
 FOCUS_DEFAULTS = {
     "enabled": True,
     "auto": "off",            # off | open | always
@@ -87,15 +89,11 @@ _EVID_RE = re.compile(r"evidence:\s*\S", re.I)
 
 # ------------------------------------------------------------------ small helpers
 
-def _config_dir():
-    return os.environ.get("CLAUDE_CONFIG_DIR", "").strip() or os.path.join(os.path.expanduser("~"), ".claude")
-
-
 def _cfg():
     """FOCUS_DEFAULTS overlaid with valid values from config.json focus.* (per key)."""
     cfg = dict(FOCUS_DEFAULTS)
     try:
-        with open(os.path.join(_config_dir(), "delegate-kit", "config.json"), encoding="utf-8") as fh:
+        with open(os.path.join(kit_dir(), "config.json"), encoding="utf-8") as fh:
             got = json.load(fh)["focus"]
         for k, dv in FOCUS_DEFAULTS.items():
             v = got.get(k)

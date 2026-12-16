@@ -25,6 +25,8 @@ import re
 import sys
 import time
 
+from kitdir import kit_dir, state_dir
+
 TAIL = 128 * 1024
 TAIL_MAX = 4 * 1024 * 1024
 PRUNE_DAYS = 7
@@ -47,18 +49,6 @@ DENY_REASON = ("Size budget reached: only single commands are allowed now - `git
 
 
 # ------------------------------------------------------------------ paths, config, state
-
-def config_dir():
-    return os.environ.get("CLAUDE_CONFIG_DIR", "").strip() or os.path.join(os.path.expanduser("~"), ".claude")
-
-
-def kit_dir():
-    return os.path.join(config_dir(), "delegate-kit")
-
-
-def state_dir():
-    return os.path.join(kit_dir(), "state")
-
 
 def load_config(section):
     """DEFAULTS[meter][section] overlaid with valid values from config.json (per key)."""

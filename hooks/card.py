@@ -16,16 +16,14 @@ import json
 import os
 import sys
 
+from kitdir import kit_dir
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-
-
-def _config_dir():
-    return os.environ.get("CLAUDE_CONFIG_DIR", "").strip() or os.path.join(os.path.expanduser("~"), ".claude")
 
 
 def card_enabled():
     try:
-        with open(os.path.join(_config_dir(), "delegate-kit", "config.json"), encoding="utf-8") as fh:
+        with open(os.path.join(kit_dir(), "config.json"), encoding="utf-8") as fh:
             v = json.load(fh)["card"]["enabled"]
         return v if isinstance(v, bool) else True
     except Exception:

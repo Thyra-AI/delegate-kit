@@ -46,6 +46,9 @@ import subprocess
 import sys
 import time
 
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "hooks"))  # checkout layout
+import kitdir  # noqa: E402  (installed: beside this file)
+
 VERSION = 1
 
 # ---------------------------------------------------------------- constants
@@ -1536,12 +1539,8 @@ def add_plan_args(p):
                    help="ignore calibration.json, use built-in defaults")
 
 
-def config_dir():
-    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
-
-
 def calibration_path():
-    return os.path.join(config_dir(), "delegate-kit", "calibration.json")
+    return os.path.join(kitdir.kit_dir(), "calibration.json")
 
 
 def clamp_calib(k, v):
