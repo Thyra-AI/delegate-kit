@@ -84,7 +84,7 @@ class HostProfile:
     agents: dict = field(default_factory=dict)
     # (text as written for Claude, text for this host), applied to composed agents and skill text.
     text: tuple = ()
-    mcp_note: str = ""  # goes before a fragment's prose when the fragment grants MCP tools
+    mcp_note: str = ""  # goes before a fragment's prose when it grants MCP tools; {server} is filled in
 
 
 CLAUDE = HostProfile(
@@ -128,9 +128,8 @@ KIMCHI = HostProfile(
          "you should not need it.", " You have no tools."),
         ("/delegate-kit:setup", "compose.py --host kimchi"),
     ),
-    mcp_note="On this harness MCP tools are reached through the `mcp` tool: find the exact name with "
-             '`mcp({ search: "<tool>" })`, then call `mcp({ tool: "<name>", args: { ... } })`. '
-             "The calls below show the tool and its arguments.",
+    mcp_note="On this harness the whole `{server}` MCP server is one tool, `mcp__{server}` (the name may carry a "
+             'prefix). Call it with `{{ tool: "<name>", args: {{ ... }} }}`; the calls below give the name and arguments.',
 )
 
 HOSTS = {h.name: h for h in (CLAUDE, KIMCHI)}
@@ -162,6 +161,11 @@ def render_text(text: str, host: HostProfile, config: Path) -> str:
     return text
 
 
+def granted_servers(tools: list) -> list:
+    """MCP servers named by `mcp__<server>__<tool>` grants."""
+    return list(dict.fromkeys(t.split("__")[1] for t in tools if t.startswith("mcp__")))
+
+
 def host_frontmatter(fm: dict, tools: list, agent: str, host: HostProfile) -> list:
     """Frontmatter lines for a host with its own format. `tools` are the Claude names the agent was granted."""
     if agent not in host.agents:
@@ -170,8 +174,8 @@ def host_frontmatter(fm: dict, tools: list, agent: str, host: HostProfile) -> li
     granted, unknown = [], []
     for tool in tools:
         if tool.startswith("mcp__"):
-            name = "mcp"
-        elif tool in host.tools:
+            continue  # granted per server, below
+        if tool in host.tools:
             name = host.tools[tool]
         else:
             unknown.append(tool)
@@ -182,11 +186,19 @@ def host_frontmatter(fm: dict, tools: list, agent: str, host: HostProfile) -> li
         print(f"note: {agent}: no {host.title} equivalent for {', '.join(unknown)}; not granted", file=sys.stderr)
     lines = [f"description: {fm.get('description', agent)}"]
     if granted:
+        # `extensions` is an allowlist of tool-name parts for everything that is not built in. Without it an
+        # agent gets every configured MCP server, one `mcp__<server>` tool each, which disallowed_tools can't
+        # name in advance. An entry must be there even when it matches nothing. It does not keep extensions
+        # from loading, so a git-guard extension still sees the agent's calls.
+        allowed = [t for t in granted if t in host.unasked_tools]
+        for server in granted_servers(tools):
+            allowed += [f"mcp__{server}", server]  # the first starts the MCP adapter, the second matches prefixed names
         # The unasked tools arrive without being listed, so they are only ever blocked, never listed.
         lines.append("tools: " + ", ".join(t for t in granted if t not in host.unasked_tools))
         blocked = [t for t in host.unasked_tools if t not in granted]
         if blocked:
             lines.append("disallowed_tools: " + ", ".join(blocked))
+        lines.append("extensions: " + ", ".join(allowed or ["delegate-kit"]))
     else:
         # extensions: false also keeps out a git-guard extension; fine only because there is nothing to guard.
         lines += ["tools: none", "extensions: false", "skills: false"]
@@ -327,8 +339,9 @@ def compose(
 
         text = (frag["sections"].get(agent) or frag["shared"]).strip()
         if text:
-            if host.mcp_note and any(t.startswith("mcp__") for t in granted):
-                text = f"{host.mcp_note}\n\n{text}"
+            if host.mcp_note and granted_servers(granted):
+                note = host.mcp_note.format(server="`, `".join(granted_servers(granted)))
+                text = f"{note}\n\n{text}"
             blocks.append(text)
             prose_from.append(frag["name"])
         if added:

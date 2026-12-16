@@ -9,6 +9,8 @@ Exit 0 = all facts hold, 1 = some changed, 2 = the probe could not run.
 
 Kimchi itself may still contact its own service (session title, model list), and it refreshes its own
 files in ~/.config/kimchi/harness when it starts.
+
+`python bin/check.py --host kimchi --live` reuses run_kimchi() here on the agents compose writes.
 """
 import json
 import re
@@ -48,6 +50,7 @@ AGENTS = {
 EXTENSION = """
 import { appendFileSync } from "node:fs";
 const model = (id) => ({ id, name: id, reasoning: true, input: ["text"],
+  thinkingLevelMap: { xhigh: "xhigh", max: "max" },
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 8000 });
 export default function (pi) {
   pi.registerProvider("mock", { baseUrl: "http://127.0.0.1:__PORT__/v1", apiKey: "dummy",
@@ -68,7 +71,7 @@ def text(content):
     return "".join(p.get("text", "") for p in content or [] if isinstance(p, dict))
 
 
-def make_handler(seen):
+def make_handler(seen, scripts):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -83,7 +86,7 @@ def make_handler(seen):
                          "tools": [t["function"]["name"] for t in req.get("tools") or []],
                          "effort": req.get("reasoning_effort"),
                          "results": [text(m["content"]) for m in msgs if m["role"] == "tool"]})
-            script = SCRIPTS.get(name, [])
+            script = scripts.get(name, [])
             if step < len(script):
                 tool, args = script[step]
                 delta = {"role": "assistant", "tool_calls": [{
@@ -106,8 +109,6 @@ def make_handler(seen):
 
 
 def find_kimchi():
-    if len(sys.argv) > 1:
-        return sys.argv[1]
     found = shutil.which("kimchi")
     if found:
         return found
@@ -119,14 +120,15 @@ def find_kimchi():
     return None
 
 
-def main():
-    kimchi = find_kimchi()
-    if not kimchi:
-        print("kimchi not found; pass its path as the first argument", file=sys.stderr)
-        return 2
+def run_kimchi(kimchi, scripts, write_agents, timeout=TIMEOUT):
+    """Run `kimchi -p SCRIPT:MAIN` once in a throwaway project against the fake model.
+
+    `write_agents(dir)` fills the project's agents folder. Returns (requests the model saw, bash calls
+    the extension saw, stderr, whether Kimchi had to be stopped at the timeout)."""
     seen = []
-    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(seen))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(seen, scripts))
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    timed_out = False
 
     with tempfile.TemporaryDirectory(prefix="dk-kimchi-", ignore_cleanup_errors=True) \
             if sys.version_info >= (3, 10) else tempfile.TemporaryDirectory(prefix="dk-kimchi-") as tmp:
@@ -134,28 +136,46 @@ def main():
         agents, exts = root / ".kimchi/agents", root / ".config/kimchi/harness/extensions"
         agents.mkdir(parents=True)
         exts.mkdir(parents=True)
-        for name, front in AGENTS.items():
-            (agents / (name + ".md")).write_text(
-                "---\ndescription: probe\n%s\n---\nYou are a test probe.\n" % front, encoding="utf-8")
+        write_agents(agents)
         log = Path(tmp) / "ext.log"
         (exts / "dkprobe.js").write_text(
             EXTENSION.replace("__PORT__", str(server.server_port)).replace("__LOG__", json.dumps(log.as_posix())),
             encoding="utf-8")
-        version = subprocess.run([kimchi, "--version"], capture_output=True, text=True,
-                                 stdin=subprocess.DEVNULL, timeout=60).stdout.strip()
-        print("kimchi", version)
         try:
             run = subprocess.run(
                 [kimchi, "-p", "--approve", "--no-auto-update", "--model", "mock/main",
                  "--session-dir", str(Path(tmp) / "sessions"), "--allow-tool", "bash(echo *)", "SCRIPT:MAIN"],
                 cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+                stdin=subprocess.DEVNULL, timeout=timeout)
             stderr = run.stderr
         except subprocess.TimeoutExpired:
-            print("note: kimchi did not exit within %ds; judging what it did before that" % TIMEOUT)
+            timed_out = True
             stderr = ""
         calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
     server.shutdown()
+    return seen, calls, stderr, timed_out
+
+
+def kimchi_version(kimchi):
+    return subprocess.run([kimchi, "--version"], capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL, timeout=60).stdout.strip()
+
+
+def write_probe_agents(folder):
+    for name, front in AGENTS.items():
+        (folder / (name + ".md")).write_text(
+            "---\ndescription: probe\n%s\n---\nYou are a test probe.\n" % front, encoding="utf-8")
+
+
+def main():
+    kimchi = sys.argv[1] if len(sys.argv) > 1 else find_kimchi()
+    if not kimchi:
+        print("kimchi not found; pass its path as the first argument", file=sys.stderr)
+        return 2
+    print("kimchi", kimchi_version(kimchi))
+    seen, calls, stderr, timed_out = run_kimchi(kimchi, SCRIPTS, write_probe_agents)
+    if timed_out:
+        print("note: kimchi did not exit within %ds; judging what it did before that" % TIMEOUT)
 
     by = {}
     for item in seen:

@@ -694,7 +694,8 @@ delegate-kit/
 │   ├── meter.py             # context meter: main and executer ladders; calls focus on prompts (--selftest)
 │   ├── card.py              # SessionStart: emits card.md, resets meter levels on compact, focus re-inject (--selftest)
 │   ├── card.md              # the delegation card, at most 250 tokens
-│   └── focus.py             # focus tracker library + Stop gate: `focus.py stop` (--selftest)
+│   ├── focus.py             # focus tracker library + Stop gate: `focus.py stop` (--selftest)
+│   └── kitdir.py            # where the kit keeps its files; shared by the hooks and bin/ scripts
 ├── commands/
 │   ├── setup.md             # /delegate-kit:setup
 │   ├── run.md               # /delegate-kit:run — hand an objective to the director
@@ -719,6 +720,7 @@ root isn't exported to a subagent's shell):
 ├── partition.py
 ├── bench.py
 ├── squash.py
+├── kitdir.py                # shared: where the kit keeps its files
 ├── meter.py, card.py, card.md, focus.py   # hook scripts
 └── config.json              # one level up: ~/.claude/delegate-kit/config.json
 ```

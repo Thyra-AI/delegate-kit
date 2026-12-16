@@ -2,7 +2,8 @@
 
 Written 2026-12-16 against the local Kimchi harness v1.43.3 (bundled in Kimchi Studio), its source at
 tag `v1.43.3`, the official docs, and this repo at 0.11.0.
-Status: Phase 0 done, nothing built yet. The harness was tested with a scripted fake model on localhost.
+Status: Phases 0 and 1 done; Phase 2 not started. The harness was tested with a scripted fake model on localhost.
+Repeated on macOS with Kimchi 1.63.0: every Phase 0 fact still holds (see "What Phase 1 changed").
 No real Kimchi model has run these agents, so model quality is untested.
 
 ## Goal
@@ -15,7 +16,7 @@ tools and model, a subagent's `git push` is blocked, `dk partition` runs, and ev
 
 ## Picking this up on another machine
 
-This branch holds 0.11.0 (focus tracking) and this plan. Next step: W1, then the rest of Phase 1.
+This branch holds 0.11.0 (focus tracking), this plan and Phase 1. Next step: Phase 2, after asking the user.
 Needs Python 3.8+. `python bin/check.py` should print `ok:`. Testing the Kimchi side also needs Kimchi installed;
 check its version, since the results below are for v1.43.3. Rerun `/delegate-kit:setup` there to install the agents.
 
@@ -41,8 +42,8 @@ check its version, since the results below are for v1.43.3. Rerun `/delegate-kit
 | Agents | `~/.config/kimchi/harness/agents/*.md`, or `.kimchi/agents/` in a trusted project | New install target |
 | Tools | Lowercase: `read bash edit write grep find ls`. Tested: `Read, Grep, Glob, Bash` leaves an agent with none of them | Translate names |
 | Model pin | The spawn code uses the call's `model`, else the parent's model. Tested: `models:` alone was ignored; `model` on the call worked | Write `models:` and also tell the caller to pass `model` |
-| Extra tools | Tested: agents also get `web_fetch`, `web_search` and `mcp`, even with a `tools:` list | Add `disallowed_tools` where an agent shouldn't have them |
-| Limits | `thinking`, `max_turns`, `token_budget`, `max_duration` are native | Replaces `effort`, `maxTurns` and part of the size meter |
+| Extra tools | Tested: agents also get `web_fetch`, `web_search` and `mcp`, even with a `tools:` list. On 1.63.0 also one `mcp__<server>` tool per configured MCP server | `disallowed_tools` plus an `extensions:` allowlist |
+| Limits | `thinking`, `max_turns`, `token_budget`, `max_duration` are native. Without `max_turns` an agent stops after 30 turns | Every agent sets `max_turns`. Replaces `effort`, `maxTurns` and part of the size meter |
 | Nesting | Subagents never get `Agent` | Decision 4 |
 | Commands | `harness/prompts/foo.md` becomes `/foo`; `$ARGUMENTS` works | Port `run`; replace `setup` and `director` |
 | Skills | `harness/skills/<name>/SKILL.md` | Same format |
@@ -62,7 +63,7 @@ Availability checked locally with `--list-models`. The choices are a starting po
 | super-thinker | `kimi-k3.1-pro` | max |
 | thinker | `glm-5.3` | high |
 | researcher, executer | `glm-5.3` | high |
-| partitioner | `glm-5.3-flash` | medium |
+| partitioner | `glm-5.3-flash` | high (the model has no `medium`; Kimchi would round it up) |
 | bug-hunter | `deepseek-v4.1-flash-1214` | high |
 | simple-tasks | `deepseek-v4.1-flash-1214` | low |
 
@@ -86,9 +87,7 @@ Kimchi Studio's own window. In print mode (`-p`) Kimchi sometimes printed its an
 unknown, so automated tests need a timeout. The fake-model method is worth keeping for the Kimchi checks in W4: it's
 free and repeatable.
 
-### Phase 1: host support in compose
-
-Start once 0.11.0 is committed, because it touches the same files.
+### Phase 1: host support in compose (done 2026-12-16)
 
 | WU | Work | Depends on |
 |---|---|---|
@@ -99,6 +98,22 @@ Start once 0.11.0 is committed, because it touches the same files.
 | W5 | Bring over the deliverables feature and squash selftest | none |
 
 Accept when: composed Claude output is byte-identical to before, and both hosts pass `check.py`.
+
+#### What Phase 1 changed from the plan
+
+- **MCP access.** `disallowed_tools: mcp` does not stop the per-server tools, so any agent could reach every MCP
+  server the user has. Each agent now has an `extensions:` allowlist: nothing, the web tools, or the servers a
+  fragment grants. Tested on 1.63.0: extensions still load, so a guard extension still blocks `bash`.
+  Not tested on 1.43.3.
+- **Deliverables are opt-in.** On `origin/kimchi` every plan got an automatic split and new warnings. Here that
+  happens only when a work unit declares `delivers`, or with `partition --deliverables`.
+- **Kimchi's `dk` has no `bench` and no `hook`.** Both read Claude data. W11 to W13 add them.
+- **Kit directory.** `hooks/kitdir.py` holds the rule. The Kimchi launcher sets `DELEGATE_KIT_DIR`, so its scripts
+  ignore `CLAUDE_CONFIG_DIR`. `git_guard.py` has an eighth copy of the rule, left for W6.
+- **`max_turns`** for agents other than the executer are first guesses, like the models.
+- **Agent text that is not true on Kimchi yet:** "a hook blocks" destructive git (until W7), the executer's size
+  budget notes (until W12), and the `dk bench` steps in simple-tasks (until W13).
+- **Checks.** `check.py` runs both hosts; `--host kimchi --live` spawns the composed agents in the installed Kimchi.
 
 ### Phase 2: usable on Kimchi
 
